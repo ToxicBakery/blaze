@@ -1353,9 +1353,12 @@ fn unary_neg_and_not_constant_promotion() {
     let f64_ = fx.ty(PNode::Float(FloatTy::F64));
     let i32_ = fx.ty(PNode::Int(IntTy::I32));
     let u32_ = fx.ty(PNode::Uint(UintTy::U32));
-    let slice_f64 = fx.r(Mutbl::Not, fx.ty(PNode::Slice(f64_)));
-    let slice_i32 = fx.r(Mutbl::Not, fx.ty(PNode::Slice(i32_)));
-    let slice_u32 = fx.r(Mutbl::Not, fx.ty(PNode::Slice(u32_)));
+    let slice_f64_ty = fx.ty(PNode::Slice(f64_));
+    let slice_f64 = fx.r(Mutbl::Not, slice_f64_ty);
+    let slice_i32_ty = fx.ty(PNode::Slice(i32_));
+    let slice_i32 = fx.r(Mutbl::Not, slice_i32_ty);
+    let slice_u32_ty = fx.ty(PNode::Slice(u32_));
+    let slice_u32 = fx.r(Mutbl::Not, slice_u32_ty);
     fx.konst("CONST_I32", i32_);
     let f_f64 = fx.func("f_f64", 0, &[], slice_f64, Default::default());
     let f_i32 = fx.func("f_i32", 0, &[], slice_i32, Default::default());
