@@ -31,7 +31,7 @@ use crate::vtable::{WITNESS_ALIGN_OFFSET, WITNESS_SIZE_OFFSET};
 
 // The common header stores u64 even when the target computes offsets in u32.
 // Valid objects fit the target's isize limit.
-fn header_word<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, vtable: Value, offset: i32) -> Value {
+pub(crate) fn header_word<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, vtable: Value, offset: i32) -> Value {
     let word = b.load(Ty::I64, Flags::NONE, vtable, offset, MemAttrs::aligned(3));
     if b.usize_ty() == Ty::I64 { word } else { b.convert(Op::Trunc, Flags::NONE, b.usize_ty(), word) }
 }

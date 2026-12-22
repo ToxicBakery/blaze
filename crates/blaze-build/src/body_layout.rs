@@ -1935,6 +1935,16 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 let value = target::build_x86_pshufb(builder, target, vector, a, b);
                 self.store_target_vector(builder, result_ty()?, value)?
             }
+            Target::X86Pmulhuw128 => {
+                arity(2)?;
+                let vector = Ty::vector(blaze_lir::Scalar::I16, 8)
+                    .ok_or_else(|| refuse("a pmulhuw vector width"))?;
+                let &[left, right] = args else { return Err(refuse("pmulhuw operand count")); };
+                let a = self.load_target_vector(builder, left, vector)?;
+                let b = self.load_target_vector(builder, right, vector)?;
+                let value = target::build_x86_pmulhuw(builder, vector, a, b);
+                self.store_target_vector(builder, result_ty()?, value)?
+            }
             Target::Float(call) => {
                 arity(call.func.arity())?;
                 let elem = call.shape.elem();
@@ -2835,7 +2845,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         self.single_field_at(field_id, field_owner, flat, index, ty, storage.size)
     }
 
-    fn single_enum_variant(&mut self, ty: AirTy, _: &PortableTys) -> Result<Option<u32>, StageBError> {
+    fn variant_is_absent(
+        &mut self, ty: AirTy, variant: u32, _: &PortableTys,
+    ) -> Result<bool, StageBError> {
         let id = self.layout_id(ty)?;
         let row = *self.layouts.get(id);
         let storage = self.storage(id, ty)?;
@@ -2843,11 +2855,18 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         if matches!(storage.kind, LayoutKind::WidePointer(_))
             || matches!(portable, PortableTy::Slice(_) | PortableTy::Str | PortableTy::DynTrait(_))
         {
-            return Ok(None);
+            return Ok(false);
         }
         match row.variants {
             Variants::Multiple { encoding: TagEncoding::TbiTopByte, .. } => Err(StageBError::Layout { ty }),
-            Variants::Multiple { .. } => Ok(None),
+            Variants::Multiple { encoding, .. } => {
+                if let TagEncoding::Niche { untagged, first, last, .. } = encoding {
+                    if variant != untagged && (variant < first || variant > last) {
+                        return Ok(true);
+                    }
+                }
+                Ok(self.layouts.variant(id, variant).map_or(false, |v_id| self.layouts.get(v_id).uninhabited))
+            }
             Variants::Single { index } => {
                 if matches!(row.fields, Fields::Struct { .. } | Fields::Union { .. })
                     && !matches!(
@@ -2860,12 +2879,16 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     )
                 {
                     let (_, enum_decl) = self.unwrap_field_owner(row.ty);
-                    let variant = usize::try_from(index).map_err(|_| StageBError::Layout { ty })?;
-                    if enum_decl.map_or(false, |adt| adt.variants.get(variant).is_none()) {
+                    let present = usize::try_from(index).map_err(|_| StageBError::Layout { ty })?;
+                    if enum_decl.map_or(false, |adt| adt.variants.get(present).is_none()) {
                         return Err(StageBError::Layout { ty });
                     }
                 }
-                Ok(self.layouts.discriminant(id, index).map(|_| index))
+                if self.layouts.discriminant(id, index).is_some() {
+                    Ok(variant != index || row.uninhabited)
+                } else {
+                    Ok(false)
+                }
             }
         }
     }

@@ -845,6 +845,7 @@ pub fn core_arch_intrinsic_effect_row(name: &str) -> Option<EffectSet> {
             || n.starts_with("llvm.x86.sse42.crc32")
             || n == "llvm.x86.avx2.pshuf.b"
             || n == "llvm.x86.ssse3.pshuf.b.128"
+            || n == "llvm.x86.sse2.pmulhu.w"
             || n.starts_with("llvm.aarch64.crypto.")
             || n.starts_with("llvm.x86.aesni.")
             || n.starts_with("llvm.x86.sha")

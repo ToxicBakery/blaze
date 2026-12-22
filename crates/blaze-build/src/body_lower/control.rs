@@ -1009,10 +1009,10 @@ using alloc: Alloc<'a> {
                 // Only expansions below it count toward the combination limit.
                 if *pat != root {
                     *nested_combinations += 1;
-                    if *nested_combinations == 64 {
+                    if *nested_combinations == 1024 {
                         return Err(BuildError::UnsupportedPat {
                             pat: root,
-                            what: "an or-pattern with more than 64 alternative combinations",
+                            what: "an or-pattern with more than 1024 alternative combinations",
                         });
                     }
                 }

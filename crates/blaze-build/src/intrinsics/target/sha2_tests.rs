@@ -178,8 +178,11 @@ fn every_sha2_name_round_trips() {
         assert_eq!(f.shape().bytes(), 16, "{name}: a Q register");
         seen += 1;
     }
-    assert_eq!(seen, 8);
+    assert_eq!(seen, 11);
     assert_eq!(super::sha2::named("llvm.aarch64.crypto.sha256su0").map(|f| f.vectors()), Some(2));
+    assert_eq!(super::sha2::named("llvm.x86.sha256msg1").map(|f| f.vectors()), Some(2));
+    assert_eq!(super::sha2::named("llvm.x86.sha256msg2").map(|f| f.vectors()), Some(2));
+    assert_eq!(super::sha2::named("llvm.x86.sha256rnds2").map(|f| f.vectors()), Some(3));
     assert_eq!(super::sha2::named("llvm.aarch64.crypto.sha512h2").map(|f| f.vectors()), Some(3));
     assert!(named("llvm.aarch64.crypto.sha1c").is_err(), "SHA-1 is not in the set");
     println!("{seen} SHA-2 names, each its own");
@@ -258,4 +261,50 @@ fn sha512_of_abc_is_the_fips_vector() {
         ]
     );
     println!("SHA-512(\"abc\") = {}", digest.iter().map(|w| format!("{w:016x}")).collect::<String>());
+}
+
+
+/// SHA-256 of "abc" through the x86 SHA-NI intrinsics matches FIPS 180-4 B.1.
+#[test]
+fn x86_sha256_of_abc_is_the_fips_vector() {
+    let block = abc_block::<64>();
+    let mut ms: [[u32; 4]; 4] = core::array::from_fn(|k| {
+        core::array::from_fn(|i| {
+            let Ok(bytes) = <[u8; 4]>::try_from(&block[16 * k + 4 * i..16 * k + 4 * i + 4]) else {
+                panic!("4 bytes")
+            };
+            u32::from_be_bytes(bytes)
+        })
+    });
+    let h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let abef_orig = [h[5], h[4], h[1], h[0]];
+    let cdgh_orig = [h[7], h[6], h[3], h[2]];
+    let (mut abef, mut cdgh) = (abef_orig, cdgh_orig);
+    for i in 0..16 {
+        let mut msg = ms[i % 4];
+        if i >= 4 {
+            let prev3 = ms[(i - 3) % 4];
+            let prev2 = ms[(i - 2) % 4];
+            let prev1 = ms[(i - 1) % 4];
+            let t = q32(Sha2Fn::X86Sha256msg1, &[msg, prev3]);
+            let align = [prev2[1], prev2[2], prev2[3], prev1[0]];
+            let t = add32(t, align);
+            msg = q32(Sha2Fn::X86Sha256msg2, &[t, prev1]);
+            ms[i % 4] = msg;
+        }
+        let wk = add32(msg, [K32[4 * i], K32[4 * i + 1], K32[4 * i + 2], K32[4 * i + 3]]);
+        cdgh = q32(Sha2Fn::X86Sha256rnds2, &[cdgh, abef, wk]);
+        let wk_hi = [wk[2], wk[3], 0, 0];
+        abef = q32(Sha2Fn::X86Sha256rnds2, &[abef, cdgh, wk_hi]);
+    }
+    let abef = add32(abef, abef_orig);
+    let cdgh = add32(cdgh, cdgh_orig);
+    let digest = [abef[3], abef[2], cdgh[3], cdgh[2], abef[1], abef[0], cdgh[1], cdgh[0]];
+    assert_eq!(
+        digest,
+        [0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223, 0xb00361a3, 0x96177a9c, 0xb410ff61, 0xf20015ad]
+    );
 }

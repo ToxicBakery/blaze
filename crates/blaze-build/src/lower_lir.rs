@@ -847,12 +847,16 @@ pub trait StageBLowerCx {
         Ok(fields.get(idx(index)).copied().map(|field| FieldAt { field, container_size: layout.size }))
     }
 
-    /// Return the sole present variant index when `ty` is a single-variant enum, without
-    /// enumerating any fields.
-    fn single_enum_variant(&mut self, ty: AirTy, tys: &PortableTys) -> Result<Option<u32>, StageBError> {
+    /// Return true when `variant` of enum `ty` is absent or uninhabited in its layout.
+    fn variant_is_absent(
+        &mut self, ty: AirTy, variant: u32, tys: &PortableTys,
+    ) -> Result<bool, StageBError> {
         Ok(match self.layout_of(ty, tys)?.enum_tag() {
-            Some(EnumTag::Single { variant, .. }) => Some(variant),
-            Some(EnumTag::Explicit { .. } | EnumTag::Niche { .. }) | None => None,
+            Some(EnumTag::Single { variant: present, .. }) => variant != present,
+            Some(EnumTag::Niche { data_variant, first_tagged, last_tagged, .. }) => {
+                variant != data_variant && (variant < first_tagged || variant > last_tagged)
+            }
+            Some(EnumTag::Explicit { .. }) | None => false,
         })
     }
 
@@ -2733,13 +2737,13 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     | StmtKind::TailCall { .. } => None,
                 };
                 if let Some((ty, variant)) = constructor {
-                    if self.cx.single_enum_variant(ty, self.tys)?.map_or(false, |present| present != variant) {
+                    if self.cx.variant_is_absent(ty, variant, self.tys)? {
                         // Specialization removed a variant with an uninhabited payload.
                         self.builder.unreachable();
                         break;
                     }
                 }
-                if self.reads_absent_single_variant(row.kind)? {
+                if self.uses_absent_variant(row.kind)? {
                     self.builder.unreachable();
                     break;
                 }
@@ -2754,7 +2758,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         Ok(())
     }
 
-    fn place_uses_absent_single_variant(&mut self, mut id: PlaceId) -> Result<bool, StageBError> {
+    fn place_uses_absent_variant(&mut self, mut id: PlaceId) -> Result<bool, StageBError> {
         for _ in 0..self.view.places.len() {
             let row = self.place(id)?;
             let Some(parent) = row.parent else {
@@ -2762,7 +2766,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             };
             if let Some(Proj::Downcast(variant)) = row.projection {
                 let base_ty = self.place(parent)?.ty;
-                if self.cx.single_enum_variant(base_ty, self.tys)?.map_or(false, |present| present != variant) {
+                if self.cx.variant_is_absent(base_ty, variant, self.tys)? {
                     return Ok(true);
                 }
             }
@@ -2771,58 +2775,89 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         Err(StageBError::Place { place: id })
     }
 
-    fn operand_uses_absent_single_variant(&mut self, op: Operand) -> Result<bool, StageBError> {
+    fn operand_uses_absent_variant(&mut self, op: Operand) -> Result<bool, StageBError> {
         match op {
-            Operand::Copy(place) | Operand::Move(place) => self.place_uses_absent_single_variant(place),
+            Operand::Copy(place) | Operand::Move(place) => self.place_uses_absent_variant(place),
             Operand::Const(_) => Ok(false),
         }
     }
 
-    fn reads_absent_single_variant(&mut self, kind: StmtKind) -> Result<bool, StageBError> {
+    fn operands_use_absent_variant(&mut self, operands: Range) -> Result<bool, StageBError> {
+        for &operand in self.operand_range(operands)? {
+            if self.operand_uses_absent_variant(operand)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn uses_absent_variant(&mut self, kind: StmtKind) -> Result<bool, StageBError> {
         match kind {
-            StmtKind::Assign { value: Value::Use(op), .. } => {
-                self.operand_uses_absent_single_variant(op)
-            }
-            StmtKind::Assign { value: Value::Aggregate { operands, .. }, .. } => {
-                for &operand in self.operand_range(operands)? {
-                    if self.operand_uses_absent_single_variant(operand)? {
-                        return Ok(true);
-                    }
+            StmtKind::Assign { dest, value } => {
+                if self.place_uses_absent_variant(dest)? {
+                    return Ok(true);
                 }
-                Ok(false)
+                match value {
+                    Value::Use(op)
+                    | Value::Unary { operand: op, .. }
+                    | Value::Cast { operand: op, .. }
+                    | Value::Repeat { operand: op, .. } => self.operand_uses_absent_variant(op),
+                    Value::Binary { lhs, rhs, .. } | Value::CheckedBinary { lhs, rhs, .. } => {
+                        Ok(self.operand_uses_absent_variant(lhs)?
+                            || self.operand_uses_absent_variant(rhs)?)
+                    }
+                    Value::RawAddress { place, .. }
+                    | Value::Len(place)
+                    | Value::Discriminant(place) => self.place_uses_absent_variant(place),
+                    Value::Aggregate { operands, .. }
+                    | Value::FormatArgs { args: operands, .. } => {
+                        self.operands_use_absent_variant(operands)
+                    }
+                    Value::SizeOf(_)
+                    | Value::AlignOf(_)
+                    | Value::ThreadLocalAddr(_)
+                    | Value::OffsetOf { .. } => Ok(false),
+                }
             }
-            StmtKind::LoadPlace { place, .. } | StmtKind::MovePlace { place, .. } => {
-                self.place_uses_absent_single_variant(place)
+            StmtKind::BorrowPlace { dest, place, .. }
+            | StmtKind::LoadPlace { dest, place }
+            | StmtKind::MovePlace { dest, place } => {
+                Ok(self.place_uses_absent_variant(dest)? || self.place_uses_absent_variant(place)?)
             }
-            StmtKind::Assign { .. }
-            | StmtKind::Nop
-            | StmtKind::BorrowPlace { .. }
+            StmtKind::StorePlace { place, value } => {
+                Ok(self.place_uses_absent_variant(place)?
+                    || self.operand_uses_absent_variant(value)?)
+            }
+            StmtKind::DropPlace { place, .. } | StmtKind::DropWith { place, .. } => {
+                self.place_uses_absent_variant(place)
+            }
+            StmtKind::CallPoly { args, .. }
+            | StmtKind::Intrinsic { args, .. }
+            | StmtKind::TailCall { args, .. } => self.operands_use_absent_variant(args),
+            StmtKind::MakeClosure { dest, captures, .. } => {
+                Ok(self.place_uses_absent_variant(dest)?
+                    || self.operands_use_absent_variant(captures)?)
+            }
+            StmtKind::SwitchInt { on: op, .. }
+            | StmtKind::Assert { cond: op, .. }
+            | StmtKind::Assume(op)
+            | StmtKind::RefineCheck { cond: op, .. } => self.operand_uses_absent_variant(op),
+            StmtKind::Nop
             | StmtKind::TwoPhaseActivate(_)
-            | StmtKind::StorePlace { .. }
-            | StmtKind::DropPlace { .. }
-            | StmtKind::DropWith { .. }
             | StmtKind::StorageLive(_)
             | StmtKind::StorageDead(_)
-            | StmtKind::CallPoly { .. }
-            | StmtKind::MakeClosure { .. }
             | StmtKind::Suspend { .. }
-            | StmtKind::SwitchInt { .. }
             | StmtKind::Goto(_)
             | StmtKind::Return
             | StmtKind::Resume
             | StmtKind::Unreachable
             | StmtKind::InlineAsm { .. }
-            | StmtKind::Intrinsic { .. }
-            | StmtKind::Assert { .. }
-            | StmtKind::Assume(_)
-            | StmtKind::RefineCheck { .. }
             | StmtKind::SetDiscriminant { .. }
             | StmtKind::Cancelled
             | StmtKind::Terminate
             | StmtKind::FakeRead(_)
             | StmtKind::Deinit(_)
-            | StmtKind::Defer(_)
-            | StmtKind::TailCall { .. } => Ok(false),
+            | StmtKind::Defer(_) => Ok(false),
         }
     }
 

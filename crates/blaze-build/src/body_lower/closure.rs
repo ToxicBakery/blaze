@@ -187,6 +187,9 @@ using alloc: Alloc<'a> {
         expected: Option<AllocRegionId>,
         is_ref: bool,
     ) -> Result<(), BuildError> {
+        if !self.strict_alloc_regions() {
+            return Ok(());
+        }
         let mismatch = |origin| match origin {
             OriginRegion::Unwritten => false,
             OriginRegion::Exact(region) => expected.is_some_and(|r| r != region),

@@ -1610,7 +1610,8 @@ using alloc: Alloc<'a> {
         let origin = self.call_origin(
             self.ret, explicit_args, using_args, call_alloc, self.callee_row(callee)?, false,
         )?;
-        if let (Some(ret), Some(entry)) = (self.ret, self.entry_alloc_region)
+        if self.strict_alloc_regions()
+            && let (Some(ret), Some(entry)) = (self.ret, self.entry_alloc_region)
             && self.ty_is_contextual(self.ground_row(self.place_row(ret)?.ty)?)?
         {
             // A neutral constructor takes its region from the caller too.
@@ -3189,6 +3190,7 @@ using alloc: Alloc<'a> {
         let held_ground = self.ground_row(held_ty)?;
 
         let op_mark = self.work.0.live.len();
+        let stmt_mark = self.air.0.statements.len();
         let op = self.operand(operand)?;
         if self.current.is_none() {
             return Ok(());
@@ -3211,22 +3213,28 @@ using alloc: Alloc<'a> {
             return Ok(());
         }
 
-        // End storage for a fresh top-level operand temp that `into_future` just
-        // consumed by value so it is never retained across a subsequent suspension.
-        if let Operand::Move(op_place) | Operand::Copy(op_place) = op {
-            let op_row = self.place_row(op_place)?;
-            if op_row.parent.is_none()
-                && matches!(
-                    self.air.0.locals.get(op_row.local.index())
-                        .ok_or(malformed("a missing await operand local"))?.kind,
-                    LocalKind::Temp(_)
-                )
-            {
-                if let Some((idx, _)) = self.work.0.live.iter().enumerate().skip(op_mark)
-                    .rfind(|(_, live)| live.place == op_place && live.storage)
-                {
+        // End storage for fresh temporaries from the await operand that have no live
+        // borrow and no drop left before the suspension point.
+        let op_direct = match op {
+            Operand::Move(place) | Operand::Copy(place) => Some(place),
+            Operand::Const(_) => None,
+        };
+        for idx in (op_mark..self.work.0.live.len()).rev() {
+            let live = *self.work.0.live.get(idx).ok_or(malformed("an AIR live entry"))?;
+            if !live.storage {
+                continue;
+            }
+            let row = self.place_row(live.place)?;
+            if row.parent.is_some() {
+                continue;
+            }
+            let kind = self.air.0.locals.get(row.local.index())
+                .ok_or(malformed("a missing await operand local"))?.kind;
+            if matches!(kind, LocalKind::Temp(_)) {
+                let direct_consumed = op_direct == Some(live.place);
+                if direct_consumed || self.is_dead_await_temp(stmt_mark, live.place, row.local, live.drop == DropAction::None)? {
                     self.remove_live_range(idx, idx + 1)?;
-                    self.emit(StmtKind::StorageDead(op_row.local), span)?;
+                    self.emit(StmtKind::StorageDead(row.local), span)?;
                 }
             }
         }
@@ -3442,6 +3450,111 @@ using alloc: Alloc<'a> {
         self.exit_scope(0, 0, span)?;
         self.emit(StmtKind::Cancelled, span)?;
         Ok(())
+    }
+
+    /// Returns `true` when `place` (owned by `local`) never had its address taken since
+    /// `stmt_mark` and either needs no drop or moved whole before the await suspended.
+    fn is_dead_await_temp(
+        &self,
+        stmt_mark: usize,
+        place: PlaceId,
+        local: blaze_typeck::typed_body::Local,
+        no_drop: bool,
+    ) -> Result<bool, BuildError> {
+        let stmts = self.air.0.statements.get(stmt_mark..)
+            .ok_or(malformed("an AIR statement slice"))?;
+        let mut moved = false;
+        let range_moves = |range: Range| -> Result<bool, BuildError> {
+            let ops = self.air.0.operands.get(range.range())
+                .ok_or(malformed("AIR operand slice"))?;
+            Ok(ops.iter().any(|op| matches!(op, Operand::Move(p) if *p == place)))
+        };
+        let range_uses_local = |range: Range| -> Result<bool, BuildError> {
+            let ops = self.air.0.operands.get(range.range())
+                .ok_or(malformed("AIR operand slice"))?;
+            for op in ops {
+                if let Operand::Move(p) | Operand::Copy(p) = *op
+                    && self.place_row(p)?.local == local
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        for stmt in stmts {
+            match stmt.kind {
+                StmtKind::BorrowPlace { place: p, .. } => {
+                    if self.place_row(p)?.local == local {
+                        return Ok(false);
+                    }
+                }
+                StmtKind::InlineAsm { .. } => return Ok(false),
+                StmtKind::MakeClosure { captures, .. } => {
+                    if range_uses_local(captures)? {
+                        return Ok(false);
+                    }
+                }
+                StmtKind::Assign { dest, value } => {
+                    match value {
+                        Value::RawAddress { place: p, .. } if self.place_row(p)?.local == local => return Ok(false),
+                        Value::Use(Operand::Move(p)) if p == place => moved = true,
+                        Value::Aggregate { operands, .. } if range_moves(operands)? => moved = true,
+                        Value::Use(_) | Value::RawAddress { .. } | Value::Binary { .. } | Value::CheckedBinary { .. }
+                        | Value::Unary { .. } | Value::Cast { .. } | Value::Aggregate { .. } | Value::Repeat { .. }
+                        | Value::Len(_) | Value::Discriminant(_) | Value::SizeOf(_) | Value::AlignOf(_)
+                        | Value::ThreadLocalAddr(_) | Value::OffsetOf { .. } | Value::FormatArgs { .. } => {}
+                    }
+                    if self.place_row(dest)?.local == local {
+                        moved = false;
+                    }
+                }
+                StmtKind::MovePlace { dest, place: src } => {
+                    if src == place {
+                        moved = true;
+                    }
+                    if self.place_row(dest)?.local == local {
+                        moved = false;
+                    }
+                }
+                StmtKind::StorePlace { value: Operand::Move(p), .. } if p == place => moved = true,
+                StmtKind::CallPoly { args, using_args, dest, .. } => {
+                    if range_moves(args)? || range_moves(using_args)? {
+                        moved = true;
+                    }
+                    if let Some(d) = dest && self.place_row(d)?.local == local {
+                        moved = false;
+                    }
+                }
+                StmtKind::Intrinsic { args, dest, .. } => {
+                    if range_moves(args)? {
+                        moved = true;
+                    }
+                    if let Some(d) = dest && self.place_row(d)?.local == local {
+                        moved = false;
+                    }
+                }
+                StmtKind::TailCall { args, .. } => {
+                    if range_moves(args)? {
+                        moved = true;
+                    }
+                }
+                StmtKind::LoadPlace { dest, .. } => {
+                    if self.place_row(dest)?.local == local {
+                        moved = false;
+                    }
+                }
+                StmtKind::Nop | StmtKind::TwoPhaseActivate(_) | StmtKind::StorePlace { .. }
+                | StmtKind::DropPlace { .. } | StmtKind::DropWith { .. }
+                | StmtKind::StorageLive(_) | StmtKind::StorageDead(_)
+                | StmtKind::Suspend { .. } | StmtKind::SwitchInt { .. }
+                | StmtKind::Goto(_) | StmtKind::Return | StmtKind::Resume
+                | StmtKind::Unreachable | StmtKind::SetDiscriminant { .. }
+                | StmtKind::Assert { .. } | StmtKind::Assume(_) | StmtKind::RefineCheck { .. }
+                | StmtKind::Cancelled | StmtKind::Terminate | StmtKind::FakeRead(_)
+                | StmtKind::Deinit(_) | StmtKind::Defer(_) => {}
+            }
+        }
+        Ok(no_drop || moved)
     }
 
     fn capture_source(&mut self, field: blaze_typeck::EnvField) -> Result<(PlaceId, u32), BuildError>

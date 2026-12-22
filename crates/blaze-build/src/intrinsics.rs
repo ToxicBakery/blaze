@@ -209,6 +209,10 @@ pub enum Which {
     PtrMask,
     /// `variant_count::<T>()`: the number of variants of an enum type (0 for any other type).
     VariantCount,
+    /// `vtable_align(ptr: *const ()) -> usize`: alignment stored in vtable header word 2.
+    VtableAlign,
+    /// `vtable_size(ptr: *const ()) -> usize`: size stored in vtable header word 1.
+    VtableSize,
     /// `va_arg::<T>(ap: &mut VaList<'_>) -> T`: reads the next C-variadic argument and advances `ap`.
     VaArg,
     /// `raw_eq::<T>(a, b)`: whether the `size_of::<T>()` bytes behind both are equal
@@ -1212,6 +1216,22 @@ impl Which {
                     "`store volatile`; an aggregate as `store volatile`s of its alignment's width (at most 8 bytes), at most 512",
                 )
             },
+            Self::VtableAlign => &const {
+                e(
+                    "vtable_align",
+                    Which::VtableAlign,
+                    "Returns the alignment of a type from its vtable pointer.",
+                    "load vtable header word 2 (`WITNESS_ALIGN_OFFSET`) as `usize`",
+                )
+            },
+            Self::VtableSize => &const {
+                e(
+                    "vtable_size",
+                    Which::VtableSize,
+                    "Returns the size of a type from its vtable pointer.",
+                    "load vtable header word 1 (`WITNESS_SIZE_OFFSET`) as `usize`",
+                )
+            },
             Self::WrappingAdd => &const {
                 e(
                     "wrapping_add",
@@ -1388,6 +1408,8 @@ pub const TABLE: &[Entry] = &[
     *Which::VolatileLoad.entry(),
     *Which::VolatileSetMemory.entry(),
     *Which::VolatileStore.entry(),
+    *Which::VtableAlign.entry(),
+    *Which::VtableSize.entry(),
     *Which::WrappingAdd.entry(),
     *Which::WrappingMul.entry(),
     *Which::WrappingSub.entry(),
@@ -1877,6 +1899,15 @@ pub(crate) fn build_with_runtime_layout<
             let l = *s.cx.layouts.get(id);
             let val = va_arg(s.b, ap, l, s.cx.va_list)?;
             Out::Scalar(val)
+        }
+        W::VtableSize | W::VtableAlign => {
+            let vt = scalar(0).ok_or_else(shape)?;
+            let offset = if c.which == W::VtableSize {
+                crate::vtable::WITNESS_SIZE_OFFSET
+            } else {
+                crate::vtable::WITNESS_ALIGN_OFFSET
+            };
+            Out::Scalar(crate::dyn_tail::header_word(&mut *s.b, vt, offset))
         }
         W::SizeOfVal | W::AlignOfVal => {
             let id = s.layout(t0.ok_or_else(need_t)?)?;

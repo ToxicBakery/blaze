@@ -313,7 +313,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         self.walk_types(root, TypeQuery::ProviderRef, |this, field| {
             if this.is_alloc_provider(field)? {
                 writable = true;
-                if this.work.0.alloc_scopes.is_empty() {
+                if !this.strict_alloc_regions() || this.work.0.alloc_scopes.is_empty() {
                     return Ok(true);
                 }
                 for scope in this.work.0.alloc_scopes.iter() {
@@ -522,9 +522,13 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     // Projected assignments can reuse a place ID after the pointer changed.
     // Recompute the binding at the use site instead of caching it on *r.
     fn projected_plan(&mut self, place: PlaceId, origin: OriginRegion) -> Result<DropAction, BuildError> {
-        let scope = match origin {
-            OriginRegion::Exact(region) => self.alloc_scope_for_region(region),
-            OriginRegion::Unwritten | OriginRegion::Conflict(_) => None,
+        let scope = if !self.strict_alloc_regions() {
+            self.active_alloc_scope()
+        } else {
+            match origin {
+                OriginRegion::Exact(region) => self.alloc_scope_for_region(region),
+                OriginRegion::Unwritten | OriginRegion::Conflict(_) => None,
+            }
         };
         let drop = self.scheduled_drop_in_scope(place, scope)?;
         let action = self.product_drop_in_scope(place, drop, scope)?;
@@ -550,6 +554,9 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     }
 
     pub(super) fn pointee_plan(&mut self, place: PlaceId) -> Result<DropAction, BuildError> {
+        if !self.strict_alloc_regions() {
+            return self.projected_plan(place, OriginRegion::Unwritten);
+        }
         let origin = self.pointee_origin(place)?;
         // Probe provider-specific obligations too. A positive answer does
         // not establish that the pointer came from the current allocator.
@@ -576,6 +583,9 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     pub(super) fn record_owner_origin(
         &mut self, place: PlaceId, incoming: OriginRegion,
     ) -> Result<(), BuildError> {
+        if !self.strict_alloc_regions() {
+            return Ok(());
+        }
         let wrong = BuildError::UnsupportedSig { what: WRONG_ALLOC_DROP };
         let (region, owner) = match self.deref_target(place)? {
             Some(RefTarget::Place(owner)) => {

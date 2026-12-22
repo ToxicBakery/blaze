@@ -88,6 +88,9 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     // The field plan is flat. Whole-value destructors instead carry the
     // obligation on the enclosing owner, even for a projected argument.
     pub(super) fn contextual_origin(&mut self, place: PlaceId) -> Result<OriginRegion, BuildError> {
+        if !self.strict_alloc_regions() {
+            return Ok(OriginRegion::Unwritten);
+        }
         let local = self.place_row(place)?.local;
         let mut origin = self.origin_region(place);
         let ancestor = self.enclosing_contextual_ancestor(place);
@@ -472,6 +475,9 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         &mut self, dest: Option<PlaceId>, args: Range, using_args: Range, mut call_alloc: CallAlloc, callee: Callee,
         closure_dispatch: bool,
     ) -> Result<OriginRegion, BuildError> {
+        if !self.strict_alloc_regions() {
+            return Ok(OriginRegion::Unwritten);
+        }
         let mut origin = OriginRegion::Unwritten;
         let action = match dest {
             Some(place) => self.write_action(place)?,

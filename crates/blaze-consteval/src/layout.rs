@@ -51,7 +51,10 @@ pub trait Layout {
     }
     /// Unsupported provider widths have no target layout.
     fn target_layout(&self) -> Option<TargetLayout> {
-        PtrBytes::from_u64(self.ptr_bytes()).map(TargetLayout::new)
+        match PtrBytes::from_u64(self.ptr_bytes()) {
+            Some(b) => Some(TargetLayout::new(b)),
+            None => None,
+        }
     }
     /// Size and alignment (log 2) of a sized ground type.
     fn size_align(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<(u64, u8), Stop>;
@@ -210,6 +213,13 @@ fn target_layout<A: Allocator + Clone>(
 impl<A: Allocator + Clone> Layout for Layouts<A> {
     fn ptr_bytes(&self) -> u64 {
         u64::from(Layouts::ptr_bytes(self))
+    }
+
+    fn target_layout(&self) -> Option<TargetLayout> {
+        match PtrBytes::from_bytes(Layouts::ptr_bytes(self)) {
+            Some(b) => Some(TargetLayout::new(b)),
+            None => None,
+        }
     }
 
     fn size_align(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<(u64, u8), Stop> {

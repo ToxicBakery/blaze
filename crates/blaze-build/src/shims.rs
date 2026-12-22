@@ -1375,6 +1375,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let dmask = mask(rty.bits(self.b.ptr_bits()));
                 let mut arms = scratch_vec(CapVec::<(u128, blaze_lir::Block, u32, Guarded<'g, CapVec<(i32, PTy)>>)>::new(), self.subst.scratch);
                 for v in 0..count {
+                    if self.layouts.variant(lay, v).map_or(false, |vlay| self.layouts.get(vlay).uninhabited) {
+                        continue;
+                    }
                     let fields = self.collect_variant_drop_fields(ty, lay, v)?;
                     if fields.0.is_empty() {
                         continue;

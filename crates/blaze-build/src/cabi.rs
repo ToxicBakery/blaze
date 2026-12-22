@@ -111,8 +111,63 @@ fn float_size(p: Prim) -> Option<u8> {
     }
 }
 
+/// Unwrap `#[repr(transparent)]` unions (such as `core::mem::MaybeUninit<T>`) to their
+/// single non-1-ZST field for C ABI classification (RFC 2645).
+fn transparent_c_ty<A: Allocator + Copy>(
+    ls: &mut Layouts<A>,
+    mut ty: PTy,
+    cx: &mut LayoutCx<'_, '_>,
+    scratch: A,
+) -> Result<PTy, CAbiError> {
+    let erased = blaze_own::Erased::new(scratch);
+    let arena = erased.handle();
+    let mut parts = crate::guarded::scratch(blaze_own::cap::Vec::new(), arena);
+    for _ in 0..16 {
+        let id = ls.of(ty, cx)?;
+        let l = *ls.get(id);
+        ty = l.call_ty;
+        let Some(PNode::Adt(key, _)) = cx.ground.view().get(ty).copied() else {
+            break;
+        };
+        let repr = cx.facts.repr(key).map_err(|m| LayoutError { ty, why: m.head() })?;
+        if !repr.transparent {
+            break;
+        }
+        let Some(adt) = cx.facts.adt(key) else {
+            break;
+        };
+        if adt.kind != AdtKind::Union {
+            break;
+        }
+        parts.clear();
+        with alloc = arena { ls.field_types(ty, cx, &mut parts) }?;
+        let mut non_zst: Option<PTy> = None;
+        let mut multi = false;
+        for &p in parts.iter() {
+            let pid = ls.of(p, cx)?;
+            let pl = *ls.get(pid);
+            if pl.size != 0 || pl.align != 0 {
+                if non_zst.is_some() {
+                    multi = true;
+                    break;
+                }
+                non_zst = Some(p);
+            }
+        }
+        if multi {
+            break;
+        }
+        match non_zst {
+            Some(inner) if inner != ty => ty = inner,
+            _ => break,
+        }
+    }
+    Ok(ty)
+}
+
 /// The class of ground type `ty`.
 pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut LayoutCx<'_, '_>, scratch: A) -> Result<Class, CAbiError> {
+    let ty = transparent_c_ty(ls, ty, cx, scratch)?;
     let id = ls.of(ty, cx)?;
     let l = *ls.get(id);
     let refused = |why| CAbiError::Refused { ty, why };
@@ -148,7 +203,17 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
             continue;
         }
         // A transparent value has its field's ABI, including when it is a member of an HFA.
-        let t = tl.call_ty;
+        let mut t = tl.call_ty;
+        let mut tl = tl;
+        let unwrapped = transparent_c_ty(ls, t, cx, scratch)?;
+        if unwrapped != t {
+            t = unwrapped;
+            let uid = ls.of(t, cx)?;
+            tl = *ls.get(uid);
+            if tl.is_zst() {
+                continue;
+            }
+        }
         let node = cx.ground.view().get(t).copied();
         // Structural sum arms overlap. They are not simultaneous HFA members,
         // even when the tag and largest arm happen to fill their combined size.
@@ -234,14 +299,18 @@ pub(crate) fn pass_of<A: Allocator + Copy>(
     item: Option<ItemKey>,
 ) -> Result<Pass, BuildError> {
     let refuse = |why| BuildError::CAbi { item, why };
-    let id = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
-    let layout = *layouts.get(id);
-    let class = class_of(layouts, layout.call_ty, cx, scratch).map_err(|error| match error {
+    let map_cabi = |error| match error {
         CAbiError::Layout(error) => crate::shims::layout_error(error),
         CAbiError::Refused { why, .. } => refuse(why),
         CAbiError::InvalidHfa { .. } => refuse("an invalid homogeneous float aggregate"),
         CAbiError::TooLarge => refuse("more than 2 GiB of stacked arguments"),
-    })?;
+    };
+    let id = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
+    let layout = *layouts.get(id);
+    let abi_ty = transparent_c_ty(layouts, layout.call_ty, cx, scratch).map_err(map_cabi)?;
+    let abi_id = layouts.of(abi_ty, cx).map_err(crate::shims::layout_error)?;
+    let abi_layout = *layouts.get(abi_id);
+    let class = class_of(layouts, abi_layout.call_ty, cx, scratch).map_err(map_cabi)?;
     // Machine-independent layouts carry no architecture. The function convention,
     // not the layout table's optional instruction-set features, selects the C ABI.
     if !matches!(conv, Conv::C | Conv::Aapcs)
@@ -250,7 +319,7 @@ pub(crate) fn pass_of<A: Allocator + Copy>(
         return Err(refuse("an aggregate in an explicit x86-64 convention"));
     }
     let scalar = |ext| -> Result<Pass, BuildError> {
-        let scalar = layout.scalar.ok_or(BuildError::Malformed {
+        let scalar = abi_layout.scalar.ok_or(BuildError::Malformed {
             what: "a scalar C ABI class without a scalar layout",
         })?;
         Ok(Pass::Scalar {

@@ -4284,7 +4284,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 self.load_i(Place::of(p), info)
             }
             // A row of the table the evaluator does not compute: refused by its name.
-            Intrinsic::SizeOfVal | Intrinsic::AlignOfVal | Intrinsic::Forget
+            Intrinsic::SizeOfVal | Intrinsic::AlignOfVal | Intrinsic::VtableSize | Intrinsic::VtableAlign | Intrinsic::Forget
             | Intrinsic::VolatileCopyMemory | Intrinsic::VolatileCopyNonoverlappingMemory
             | Intrinsic::VolatileSetMemory | Intrinsic::WriteBoxViaMove
             | Intrinsic::VolatileLoad | Intrinsic::VolatileStore
@@ -6117,7 +6117,8 @@ mod validity {
                     PNode::Str => {
                         let len = pl.len_meta().ok_or(malformed("a str without length metadata"))?;
                         if len != 0 {
-                            charge(self, len)?;
+                            charge(self, 1)?;
+                            self.charge_steps(len.div_ceil(64))?;
                             let ptr = self.loaded_ptr(pl)?;
                             let bytes = self.work.mem.read_bytes(ptr, len)?;
                             core::str::from_utf8(bytes).map_err(|_| malformed("invalid UTF-8 in a str"))?;
@@ -6148,6 +6149,26 @@ mod validity {
                         // lengths impose no byte offset even at u64::MAX.
                         let size = len.checked_mul(stride).ok_or(malformed("a sequence larger than isize::MAX"))?;
                         self.check_extent(size, 0)?;
+                        let elem_node = self.node(elem)?;
+                        let plain_num = matches!(
+                            elem_node,
+                            PNode::Int(
+                                IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::I128 | IntTy::Isize
+                            ) | PNode::Uint(
+                                UintTy::U8 | UintTy::U16 | UintTy::U32 | UintTy::U64 | UintTy::U128 | UintTy::Usize
+                            ) | PNode::Float(_)
+                        );
+                        if plain_num {
+                            charge(self, 1)?;
+                            self.charge_steps(size.div_ceil(64))?;
+                            let ptr = self.loaded_ptr(pl)?;
+                            match self.work.mem.read_bytes(ptr, size) {
+                                Ok(_) => continue,
+                                Err(Refusal::PartialPointer { .. })
+                                    if stride >= self.target.ptr_bytes.bytes_u64() => {}
+                                Err(err) => return Err(Stop::Refused(err)),
+                            }
+                        }
                         let count = if stride == 0 { 1 } else { len };
                         charge(self, count)?;
                         for k in (0..count).rev() {

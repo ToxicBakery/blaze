@@ -311,6 +311,9 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
     pub(super) fn validate_return_origin(
         &mut self, place: PlaceId, entry: AllocRegionId,
     ) -> Result<(), BuildError> {
+        if !self.strict_alloc_regions() {
+            return Ok(());
+        }
         let origin = self.contextual_origin(place)?;
         if origin != OriginRegion::Unwritten && origin != OriginRegion::Exact(entry) {
             return Err(BuildError::UnsupportedSig { what: WRONG_ALLOC_DROP });
@@ -520,6 +523,9 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
     }
 
     pub(super) fn validate_loop_checks(&mut self, loop_id: u32) -> Result<(), BuildError> {
+        if !self.strict_alloc_regions() {
+            return Ok(());
+        }
         for i in 0..self.work.0.checked_calls.len() {
             let check = *self.work.0.checked_calls.get(i).ok_or(malformed("an AIR call check"))?;
             if check.loop_id == loop_id && check.epoch == self.current_epoch(check.place)? {
@@ -562,6 +568,12 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
     }
 
     pub(super) fn finish_origin_flows(&mut self) -> Result<(), BuildError> {
+        if !self.strict_alloc_regions() {
+            self.work.0.reference_edges.clear();
+            self.work.0.indirect_ref_writes.clear();
+            self.work.0.origin_edges.clear();
+            return Ok(());
+        }
         self.propagate_origin_flows()?;
         self.work.0.reference_edges.clear();
         self.work.0.indirect_ref_writes.clear();

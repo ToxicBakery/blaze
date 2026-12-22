@@ -100,6 +100,7 @@ enum Path {
     Root,
     Standard,
     Relative,
+    DollarCrate,
     Other,
 }
 
@@ -123,14 +124,63 @@ struct MacroNesting {
     segment: Path,
     path: Path,
     dollar: bool,
+    dollar_crate: bool,
 }
 
 struct Word<'t> {
     text: &'t str,
     call: bool,
     dynamic: bool,
+    crate_local_dynamic: bool,
     forwarded: bool,
     attribute: bool,
+}
+
+struct PeekSlot<'t> {
+    buffered: Option<&'t str>,
+    remaining: usize,
+    done: bool,
+}
+
+impl<'t> PeekSlot<'t> {
+    fn new() -> Option<Self> {
+        let remaining = usize::try_from(crate::Limits::DEFAULT.steps).ok()?;
+        Some(Self { buffered: None, remaining, done: false })
+    }
+
+    fn pull(&mut self, next_raw: &mut dyn FnMut() -> Option<&'t str>) -> Option<&'t str> {
+        if self.done || self.remaining == 0 {
+            return None;
+        }
+        match next_raw() {
+            Some(tok) => {
+                self.remaining -= 1;
+                Some(tok)
+            }
+            None => {
+                self.done = true;
+                None
+            }
+        }
+    }
+
+    fn next_token(&mut self, next_raw: &mut dyn FnMut() -> Option<&'t str>) -> Option<&'t str> {
+        match self.buffered.take() {
+            Some(tok) => Some(tok),
+            None => self.pull(next_raw),
+        }
+    }
+
+    fn peek_token(&mut self, next_raw: &mut dyn FnMut() -> Option<&'t str>) -> Option<&'t str> {
+        if self.buffered.is_none() {
+            self.buffered = self.pull(next_raw);
+        }
+        self.buffered
+    }
+
+    fn exhausted(&mut self, next_raw: &mut dyn FnMut() -> Option<&'t str>) -> bool {
+        self.buffered.is_none() && (self.done || next_raw().is_none())
+    }
 }
 
 impl MacroNesting {
@@ -146,6 +196,7 @@ impl MacroNesting {
             segment: Path::Root,
             path: Path::Bare,
             dollar: false,
+            dollar_crate: false,
         }
     }
 
@@ -203,24 +254,29 @@ impl MacroNesting {
         Some(close)
     }
 
-    fn next<'t>(
+    fn step<'t>(
         &mut self,
-        tokens: &mut core::iter::Peekable<impl Iterator<Item = &'t str>>,
+        tokens: &mut PeekSlot<'t>,
+        next_raw: &mut dyn FnMut() -> Option<&'t str>,
     ) -> Option<Option<Word<'t>>> {
         use Context::{Attribute, AttributeTail, Code, Conditional, Derive, Doc, Ignore, Matcher, Predicate};
-        while let Some(text) = tokens.next() {
+        while let Some(text) = tokens.next_token(next_raw) {
             // LexedStr splits :: into two tokens. Unknown module paths may
             // refer to user macros even when their final name is familiar.
             let path = self.path;
-            let user_path = matches!(path, Path::Other | Path::Root);
+            let user_path = matches!(path, Path::Other | Path::Root | Path::DollarCrate);
             let variable = self.dollar;
+            let crate_local = self.dollar_crate;
             self.dollar = text == "$";
-            let split_path = text == ":" && tokens.peek() == Some(&":");
+            self.dollar_crate = text == "$" && matches!(path, Path::DollarCrate);
+            let split_path = text == ":" && tokens.peek_token(next_raw) == Some(":");
             self.path = if split_path || text == "::" { self.segment } else { Path::Bare };
             if split_path {
-                tokens.next()?;
+                tokens.next_token(next_raw)?;
             }
-            self.segment = if matches!(path, Path::Root) && matches!(text, "core" | "std") {
+            self.segment = if variable && text == "crate" && matches!(path, Path::Bare) {
+                Path::DollarCrate
+            } else if matches!(path, Path::Root) && matches!(text, "core" | "std") {
                 Path::Standard
             } else if (matches!(path, Path::Bare) && !variable && matches!(text, "core" | "std" | "bstd"))
                 || (matches!(path, Path::Root) && text == "bstd")
@@ -254,16 +310,17 @@ impl MacroNesting {
                 continue;
             }
             if text == "#" && self.current.context != Matcher {
-                if tokens.peek() == Some(&"!") {
-                    tokens.next()?;
+                if tokens.peek_token(next_raw) == Some("!") {
+                    tokens.next_token(next_raw)?;
                 }
-                if tokens.peek() == Some(&"[") {
-                    self.enter(tokens.next()?, Attribute)?;
+                if tokens.peek_token(next_raw) == Some("[") {
+                    let open = tokens.next_token(next_raw)?;
+                    self.enter(open, Attribute)?;
                     continue;
                 }
             }
             let name = text.strip_prefix("r#").unwrap_or(text);
-            let path_prefix = matches!(tokens.peek().copied(), Some(":" | "::"));
+            let path_prefix = matches!(tokens.peek_token(next_raw), Some(":" | "::"));
             let mut attribute = self.current.context == Derive && macro_name(text) && !path_prefix;
             if matches!(self.current.context, Attribute | Conditional) {
                 let standalone = self.current.context == Attribute;
@@ -278,18 +335,19 @@ impl MacroNesting {
                     }
                     continue;
                 }
-                if !user_path && matches!(name, "cfg" | "cfg_attr" | "derive") && tokens.peek() == Some(&"(") {
+                if !user_path && matches!(name, "cfg" | "cfg_attr" | "derive") && tokens.peek_token(next_raw) == Some("(") {
                     let inner = if name == "cfg_attr" { Predicate } else if name == "derive" { Derive } else { Ignore };
-                    self.enter(tokens.next()?, inner)?;
+                    let open = tokens.next_token(next_raw)?;
+                    self.enter(open, inner)?;
                     continue;
                 }
                 attribute = user_path || !matches!(name, "inline" | "test" | "allow" | "warn" | "deny" | "forbid" | "expect");
             }
             let forwarded = self.current.context == Matcher;
             let mut call = false;
-            if macro_name(text) && tokens.peek() == Some(&"!") {
-                tokens.next()?;
-                if matches!(tokens.peek().copied(), Some("(" | "[" | "{")) {
+            if macro_name(text) && tokens.peek_token(next_raw) == Some("!") {
+                tokens.next_token(next_raw)?;
+                if matches!(tokens.peek_token(next_raw), Some("(" | "[" | "{")) {
                     call = true;
                     let inner = if forwarded || variable || user_path
                         || (name == "stringify" && matches!(path, Path::Relative))
@@ -298,18 +356,26 @@ impl MacroNesting {
                     } else {
                         arguments(name)
                     };
-                    self.enter(tokens.next()?, inner)?;
-                    if name == "cfg" && inner == Code && matches!(tokens.peek().copied(), Some(")" | "]" | "}")) {
+                    let open = tokens.next_token(next_raw)?;
+                    self.enter(open, inner)?;
+                    if name == "cfg" && inner == Code && matches!(tokens.peek_token(next_raw), Some(")" | "]" | "}")) {
                         return None;
                     }
                 } else if !forwarded && !variable && matches!(name, "cfg" | "stringify" | "include" | "include_bytes" | "include_str" | "env" | "option_env")
-                    && tokens.peek() != Some(&"=")
+                    && tokens.peek_token(next_raw) != Some("=")
                 {
                     return None;
                 }
             }
             let text = if split_path { "::" } else { text };
-            return Some(Some(Word { text, call, dynamic: call && variable, forwarded, attribute }));
+            return Some(Some(Word {
+                text,
+                call,
+                dynamic: call && variable,
+                crate_local_dynamic: call && variable && crate_local,
+                forwarded,
+                attribute,
+            }));
         }
         (self.depth == 0).then_some(None)
     }
@@ -322,8 +388,13 @@ impl MacroNesting {
 pub struct DeferredReads<'a> {
     callers: blaze_hash::HashMap<ContentId, Vec<ContentId>, Alloc<'a>>,
     deferred: blaze_hash::HashSet<ContentId, Alloc<'a>>,
+    deferred_calls: blaze_hash::HashSet<ContentId, Alloc<'a>>,
     opaque: blaze_hash::HashSet<ContentId, Alloc<'a>>,
     pending: Vec<ContentId>,
+    local_macros: Vec<ContentId>,
+    crate_dynamic: Vec<ContentId>,
+    private_templates: blaze_hash::HashSet<ContentId, Alloc<'a>>,
+    exported_templates: blaze_hash::HashSet<ContentId, Alloc<'a>>,
 }
 
 impl Drop for DeferredReads<'_> {
@@ -332,6 +403,8 @@ impl Drop for DeferredReads<'_> {
         // allocator shared by the worklist and every adjacency list.
         let alloc = *self.callers.allocator();
         replace_linear(&mut self.pending, Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.local_macros, Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.crate_dynamic, Vec::new()).drop_with(alloc);
         for (_, aliases) in self.callers.drain() {
             aliases.drop_with(alloc);
         }
@@ -343,8 +416,13 @@ impl<'a> DeferredReads<'a> {
         Self {
             callers: blaze_hash::HashMap::new_in(alloc),
             deferred: blaze_hash::HashSet::new_in(alloc),
+            deferred_calls: blaze_hash::HashSet::new_in(alloc),
             opaque: blaze_hash::HashSet::new_in(alloc),
             pending: Vec::new(),
+            local_macros: Vec::new(),
+            crate_dynamic: Vec::new(),
+            private_templates: blaze_hash::HashSet::new_in(alloc),
+            exported_templates: blaze_hash::HashSet::new_in(alloc),
         }
     }
 
@@ -352,9 +430,24 @@ impl<'a> DeferredReads<'a> {
         ContentId::of("blaze code identity macro name 1", name.strip_prefix("r#").unwrap_or(name).as_bytes())
     }
 
+    fn note_local_macro(&mut self, key: ContentId) -> Option<()> {
+        if !self.local_macros.contains(&key) {
+            with alloc = *self.callers.allocator() { self.local_macros.try_push(key).ok() }?;
+        }
+        Some(())
+    }
+
+    fn note_crate_dynamic(&mut self, key: ContentId) -> Option<()> {
+        if !self.crate_dynamic.contains(&key) {
+            with alloc = *self.callers.allocator() { self.crate_dynamic.try_push(key).ok() }?;
+        }
+        Some(())
+    }
+
     pub fn opaque(&mut self, name: &str) -> Option<()> {
         self.opaque.try_reserve(1).ok()?;
         let key = Self::symbol(name);
+        self.note_local_macro(key)?;
         if self.opaque.insert(key) {
             with alloc = *self.callers.allocator() { self.pending.try_push(key).ok() }?;
         }
@@ -365,6 +458,7 @@ impl<'a> DeferredReads<'a> {
         if arguments(alias) != Context::Matcher && original != alias {
             return self.opaque(alias);
         }
+        self.note_local_macro(Self::symbol(alias))?;
         self.reference(original, alias)
     }
 
@@ -400,16 +494,94 @@ impl<'a> DeferredReads<'a> {
                 self.edge(original, alias)?;
             }
         }
+        for &caller in other.crate_dynamic.iter() {
+            for &target in other.local_macros.iter() {
+                if target != caller {
+                    self.edge(target, caller)?;
+                }
+            }
+        }
         Some(())
     }
 
     pub fn template<'t>(&mut self, name: &str, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
+        let key = Self::symbol(name);
+        self.exported_templates.try_reserve(1).ok()?;
+        self.exported_templates.insert(key);
+        self.record_template(name, key, tokens)
+    }
+
+    /// Track a crate-private `macro_rules!` (without `#[macro_export]`). It is
+    /// still checked against its own crate's bodies and exported macros in
+    /// `seal_crate`, but cannot collide with unrelated names in downstream crates.
+    pub fn private_template<'t>(&mut self, name: &str, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
+        let key = Self::symbol(name);
+        self.private_templates.try_reserve(1).ok()?;
+        self.private_templates.insert(key);
+        self.record_template(name, key, tokens)
+    }
+
+    fn record_template<'t>(&mut self, name: &str, key: ContentId, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
         // Definitions and imports can arrive after calls, even via merge.
         // A user definition can reinterpret the arguments we skipped.
+        self.note_local_macro(key)?;
         if arguments(name) != Context::Matcher {
             self.opaque(name)?;
         }
         self.calls(Some(name), tokens, false)
+    }
+
+    /// Close crate-local macro propagation after scanning one crate's templates,
+    /// aliases, and bodies, then drop crate-private opaque names that cannot be
+    /// named outside this crate.
+    pub fn seal_crate(&mut self) -> Option<()> {
+        let alloc = *self.callers.allocator();
+        let locals = replace_linear(&mut self.local_macros, Vec::new());
+        let dynamics = replace_linear(&mut self.crate_dynamic, Vec::new());
+        let mut linked = Some(());
+        for &caller in dynamics.iter() {
+            for &target in locals.iter() {
+                if target != caller && self.edge(target, caller).is_none() {
+                    linked = None;
+                    break;
+                }
+            }
+            if linked.is_none() {
+                break;
+            }
+        }
+        locals.drop_with(alloc);
+        dynamics.drop_with(alloc);
+        linked?;
+        while let Some(name) = self.pending.pop() {
+            let private_only = self.private_templates.contains(&name)
+                && !self.exported_templates.contains(&name);
+            let hit = if private_only {
+                self.deferred_calls.contains(&name)
+            } else {
+                self.deferred.contains(&name)
+            };
+            if hit {
+                return None;
+            }
+            if let Some(callers) = self.callers.get(&name) {
+                for &caller in callers.iter() {
+                    self.opaque.try_reserve(1).ok()?;
+                    if self.opaque.insert(caller) {
+                        with alloc = alloc { self.pending.try_push(caller).ok() }?;
+                    }
+                }
+            }
+        }
+        for &priv_key in self.private_templates.iter() {
+            if !self.exported_templates.contains(&priv_key) {
+                self.opaque.remove(&priv_key);
+            }
+        }
+        for &key in self.opaque.iter() {
+            with alloc = alloc { self.pending.try_push(key).ok() }?;
+        }
+        Some(())
     }
 
     pub fn body<'t>(&mut self, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
@@ -429,19 +601,25 @@ impl<'a> DeferredReads<'a> {
     fn calls<'t>(
         &mut self,
         template: Option<&str>,
-        tokens: impl Iterator<Item = &'t str>,
+        mut tokens: impl Iterator<Item = &'t str>,
         hashed_environment: bool,
     ) -> Option<()> {
         // Bound the underlying stream so skipped attributes also spend fuel.
         // Probe the tail afterwards: a truncated prefix is never a complete scan.
-        let mut source = tokens.fuse();
-        let mut tokens = source.by_ref().take(usize::try_from(crate::Limits::DEFAULT.steps).ok()?).peekable();
+        let mut slot = PeekSlot::new()?;
         let mut previous = "";
         let mut nesting = MacroNesting::new();
         let mut in_use = false;
-        while let Some(Word { text: word, call, dynamic, forwarded, attribute }) = nesting.next(&mut tokens)? {
+        while let Some(Word { text: word, call, dynamic, crate_local_dynamic, forwarded, attribute }) =
+            nesting.step(&mut slot, &mut || tokens.next())?
+        {
             if dynamic {
-                self.opaque(template?)?;
+                let caller = template?;
+                if crate_local_dynamic {
+                    self.note_crate_dynamic(Self::symbol(caller))?;
+                } else {
+                    self.opaque(caller)?;
+                }
                 continue;
             }
             // A held block has no crate-level decls. Read its imports from
@@ -449,16 +627,20 @@ impl<'a> DeferredReads<'a> {
             // Keep scanning the entire tree: calls may precede the import.
             match word {
                 "macro_rules" | "macro" if !forwarded => {
-                    if let Some(&name) = tokens.peek() {
+                    if let Some(name) = slot.peek_token(&mut || tokens.next()) {
                         if arguments(name) != Context::Matcher {
                             self.opaque(name)?;
                         }
                     }
                 }
-                "use" if tokens.peek() != Some(&"<") => in_use = true,
+                "use" => {
+                    if slot.peek_token(&mut || tokens.next()) != Some("<") {
+                        in_use = true;
+                    }
+                }
                 ";" => in_use = false,
                 "as" if in_use => {
-                    let alias = tokens.peek().copied()?;
+                    let alias = slot.peek_token(&mut || tokens.next())?;
                     if alias != "_" {
                         if previous == "self" || arguments(alias) != Context::Matcher {
                             self.opaque(alias)?;
@@ -475,7 +657,7 @@ impl<'a> DeferredReads<'a> {
             // A template can supply the bang as a token tree. Peek here
             // because the nesting scanner skips intervening delimiters.
             if let Some(caller) = template {
-                if !call && tokens.peek() == Some(&"$") {
+                if !call && slot.peek_token(&mut || tokens.next()) == Some("$") {
                     if host_read_name(word) {
                         self.opaque(caller)?;
                         continue;
@@ -505,18 +687,48 @@ impl<'a> DeferredReads<'a> {
             if let Some(caller) = template {
                 self.reference(word, caller)?;
             } else {
+                let sym = Self::symbol(word);
                 self.deferred.try_reserve(1).ok()?;
-                self.deferred.insert(Self::symbol(word));
+                self.deferred.insert(sym);
+                if !forwarded {
+                    self.deferred_calls.try_reserve(1).ok()?;
+                    self.deferred_calls.insert(sym);
+                }
             }
         }
-        source.next().is_none().then_some(())
+        slot.exhausted(&mut || tokens.next()).then_some(())
     }
 
     pub fn complete(mut self) -> Option<()> {
+        let alloc = *self.callers.allocator();
+        let locals = replace_linear(&mut self.local_macros, Vec::new());
+        let dynamics = replace_linear(&mut self.crate_dynamic, Vec::new());
+        let mut linked = Some(());
+        for &caller in dynamics.iter() {
+            for &target in locals.iter() {
+                if target != caller && self.edge(target, caller).is_none() {
+                    linked = None;
+                    break;
+                }
+            }
+            if linked.is_none() {
+                break;
+            }
+        }
+        locals.drop_with(alloc);
+        dynamics.drop_with(alloc);
+        linked?;
         // Each name enters pending only on its first insertion into opaque.
         // Even cyclic aliases therefore visit each adjacency list at most once.
         while let Some(name) = self.pending.pop() {
-            if self.deferred.contains(&name) {
+            let private_only = self.private_templates.contains(&name)
+                && !self.exported_templates.contains(&name);
+            let hit = if private_only {
+                self.deferred_calls.contains(&name)
+            } else {
+                self.deferred.contains(&name)
+            };
+            if hit {
                 return None;
             }
             if let Some(callers) = self.callers.get(&name) {
@@ -536,15 +748,16 @@ impl<'a> DeferredReads<'a> {
 /// single token) from a file item or expansion. A computed path that cannot
 /// be resolved here must not silently disappear from the reflection key.
 pub fn macro_inputs<'t, 'a>(
-    tokens: impl Iterator<Item = &'t str>,
+    mut tokens: impl Iterator<Item = &'t str>,
     alloc: Alloc<'a>,
 ) -> Option<MacroInputs<'a>> {
     // Charge nested concat! arguments and doc attributes to this same scan.
-    let mut source = tokens.fuse();
-    let mut tokens = source.by_ref().take(usize::try_from(crate::Limits::DEFAULT.steps).ok()?).peekable();
+    let mut slot = PeekSlot::new()?;
     let mut reads = MacroInputs(Vec::new(), alloc);
     let mut nesting = MacroNesting::new();
-    while let Some(Word { text: word, call, dynamic, .. }) = nesting.next(&mut tokens)? {
+    while let Some(Word { text: word, call, dynamic, .. }) =
+        nesting.step(&mut slot, &mut || tokens.next())?
+    {
         let name = word.strip_prefix("r#").unwrap_or(word);
         if !host_read_name(name) || dynamic || !call {
             continue;
@@ -552,13 +765,15 @@ pub fn macro_inputs<'t, 'a>(
         // The literal parser consumes the balanced call as a unit.
         let close = nesting.leave()?;
         let mut value = LinearGuard::new(String::new(), move |s| s.drop_with(alloc));
-        let mut part = tokens.next()?;
+        let mut part = slot.next_token(&mut || tokens.next())?;
         let concat = part == "concat";
         if concat {
-            if tokens.next()? != "!" || tokens.next()? != "(" {
+            if slot.next_token(&mut || tokens.next())? != "!"
+                || slot.next_token(&mut || tokens.next())? != "("
+            {
                 return None;
             }
-            part = tokens.next()?;
+            part = slot.next_token(&mut || tokens.next())?;
         }
         loop {
             if part.starts_with('b') {
@@ -570,30 +785,30 @@ pub fn macro_inputs<'t, 'a>(
             if !concat {
                 break;
             }
-            let end = tokens.next()?;
+            let end = slot.next_token(&mut || tokens.next())?;
             if end == ")" {
                 break;
             }
             if end != "," {
                 return None;
             }
-            part = tokens.next()?;
+            part = slot.next_token(&mut || tokens.next())?;
             if part == ")" {
                 break;
             }
         }
-        let mut end = tokens.next()?;
+        let mut end = slot.next_token(&mut || tokens.next())?;
         if end == "," {
-            end = tokens.next()?;
+            end = slot.next_token(&mut || tokens.next())?;
             // env! accepts a second literal as its diagnostic message.
             if name == "env" && end.as_bytes() != [close] {
                 if end.starts_with('b') {
                     return None;
                 }
                 crate::lit::bytes(end, alloc, false).ok()?;
-                end = tokens.next()?;
+                end = slot.next_token(&mut || tokens.next())?;
                 if end == "," {
-                    end = tokens.next()?;
+                    end = slot.next_token(&mut || tokens.next())?;
                 }
             }
         }
@@ -611,7 +826,7 @@ pub fn macro_inputs<'t, 'a>(
         };
         with alloc = alloc { reads.0.push(input) }
     }
-    source.next().is_none().then_some(reads)
+    slot.exhausted(&mut || tokens.next()).then_some(reads)
 }
 
 /// A completed environment scan authorizes forwarded reads. Exhaustion

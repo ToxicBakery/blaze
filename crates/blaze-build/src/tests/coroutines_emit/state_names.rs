@@ -122,6 +122,31 @@ fn every_slot_kept_across_a_suspension_names_a_flow_local() {
 }
 
 #[test]
+fn consumed_subexpr_temp_in_await_operand_does_not_cross_suspend() {
+    let mut w = open_world();
+    let item = async_fn(&mut w, "two_subexpr", "two_subexpr_future");
+    w.fx.finish();
+    let mut b = async_body();
+    let mut lits = StdVec::new();
+    let one = lit(&mut b, &mut lits, 1);
+    let two_lit = lit(&mut b, &mut lits, 2);
+    let _temp_sum = bin(&mut b, BinOp::Add, one, two_lit);
+    let awaited = call_await(&mut b, "twice");
+    let (s0, r) = let_u64(&mut b, "r", awaited);
+    let forty = lit(&mut b, &mut lits, 40);
+    let sum = bin(&mut b, BinOp::Add, forty, b.local(r));
+    let body = b.block(&[s0], Some(sum));
+    let root = b.async_block(body, Capture::Move);
+    let progs = [Prog { item, b: &b, root, lits: &lits }];
+    let saved = [
+        (Identity::Temp(awaited, Role::Awaitee), (16, 3), false),
+    ];
+    let laid = Laid::new((0, 0), &saved, 1, StatePlant::None);
+    let ran = run_laid(&w, &progs, Script::Complete, Some(&laid)).unwrap_or_else(|e| panic!("the laid build: {e}"));
+    assert_eq!(ran, Ran { value: 42, polls: 3, drops: 0, made: 1 });
+}
+
+#[test]
 fn lay_state_with_upvar_flags_places_flags_inside_region() {
     let heap = blaze_own::testing::heap();
     let a = heap.alloc();

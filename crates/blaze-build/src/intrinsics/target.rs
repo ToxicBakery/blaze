@@ -93,11 +93,13 @@ pub enum Target {
     X86Pshufb128,
     /// `llvm.x86.avx2.pshuf.b`: 32-byte (2x16-byte in-lane) shuffle (`fn(u8x32, u8x32) -> u8x32`).
     X86Pshufb256,
+    /// `llvm.x86.sse2.pmulhu.w`: eight-lane unsigned 16-bit high multiply (`fn(u16x8, u16x8) -> u16x8`).
+    X86Pmulhuw128,
 }
 
 /// Every barrier, hint, and standalone x86 target intrinsic in declaration order (the float, NEON,
 /// SHA3, SHA2, CRC32 and PMULL families live in their own submodules).
-pub const ALL: [Target; 8] = [
+pub const ALL: [Target; 9] = [
     Target::Aarch64Isb,
     Target::Aarch64Dmb,
     Target::Aarch64Dsb,
@@ -106,6 +108,7 @@ pub const ALL: [Target; 8] = [
     Target::X86Xgetbv,
     Target::X86Pshufb128,
     Target::X86Pshufb256,
+    Target::X86Pmulhuw128,
 ];
 
 /// The most bytes of an unknown name [`UnknownTarget`] keeps.
@@ -191,6 +194,7 @@ impl Target {
             Target::X86Xgetbv => "llvm.x86.xgetbv",
             Target::X86Pshufb128 => "llvm.x86.ssse3.pshuf.b.128",
             Target::X86Pshufb256 => "llvm.x86.avx2.pshuf.b",
+            Target::X86Pmulhuw128 => "llvm.x86.sse2.pmulhu.w",
             Target::Float(call) => call.link_name(),
             Target::Neon(call) => call.link_name(),
             Target::Sha3(call) => call.link_name(),
@@ -230,6 +234,9 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, t: Target,
         }
         Target::X86Pshufb128 | Target::X86Pshufb256 => {
             return Err(BuildError::Target { target: t, expr: None, why: "`pshufb` built as a barrier with an immediate (a build bug)" });
+        }
+        Target::X86Pmulhuw128 => {
+            return Err(BuildError::Target { target: t, expr: None, why: "`pmulhuw` built as a barrier with an immediate (a build bug)" });
         }
         Target::Aarch64Isb | Target::Aarch64Dmb | Target::Aarch64Dsb | Target::Aarch64Hint => {}
     }
@@ -273,4 +280,11 @@ pub fn build_x86_pshufb<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>,
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(vty), Param::of(vty)], &[Param::of(vty)]);
     let id = b.intrinsic(t.link_name(), sig);
     b.target_intrinsic(id, &[tbl, mask])
+}
+
+/// Builds `llvm.x86.sse2.pmulhu.w` (`vty = <8 x i16>`) as a native `Op::TargetIntrinsic`.
+pub fn build_x86_pmulhuw<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, vty: Ty, lhs: Value, rhs: Value) -> Value {
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(vty), Param::of(vty)], &[Param::of(vty)]);
+    let id = b.intrinsic(Target::X86Pmulhuw128.link_name(), sig);
+    b.target_intrinsic(id, &[lhs, rhs])
 }

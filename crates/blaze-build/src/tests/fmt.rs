@@ -165,6 +165,10 @@ impl World for FmtWorld {
         self.w.const_value(s, item)
     }
 
+    fn const_bits(&self, s: Seal, item: ItemKey) -> Fetch<Option<u128>> {
+        self.w.const_bits(s, item)
+    }
+
     fn opaque_hidden(&self, s: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {
         World::opaque_hidden(&self.w, s, item)
     }

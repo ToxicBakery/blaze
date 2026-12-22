@@ -60,13 +60,16 @@ use blaze_lir::{Builder, Flags, Op, Ty, Value};
 
 use super::neon::IntShape;
 
-/// A function of the SHA-256 and SHA-512 extensions.
+/// A function of the AArch64 and x86 SHA-256 / SHA-512 extensions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sha2Fn {
     Sha256h,
     Sha256h2,
     Sha256su0,
     Sha256su1,
+    X86Sha256msg1,
+    X86Sha256msg2,
+    X86Sha256rnds2,
     Sha512h,
     Sha512h2,
     Sha512su0,
@@ -80,6 +83,9 @@ pub fn all() -> impl Iterator<Item = Sha2Fn> {
         Sha2Fn::Sha256h2,
         Sha2Fn::Sha256su0,
         Sha2Fn::Sha256su1,
+        Sha2Fn::X86Sha256msg1,
+        Sha2Fn::X86Sha256msg2,
+        Sha2Fn::X86Sha256rnds2,
         Sha2Fn::Sha512h,
         Sha2Fn::Sha512h2,
         Sha2Fn::Sha512su0,
@@ -100,6 +106,9 @@ impl Sha2Fn {
             Sha2Fn::Sha256h2 => "llvm.aarch64.crypto.sha256h2",
             Sha2Fn::Sha256su0 => "llvm.aarch64.crypto.sha256su0",
             Sha2Fn::Sha256su1 => "llvm.aarch64.crypto.sha256su1",
+            Sha2Fn::X86Sha256msg1 => "llvm.x86.sha256msg1",
+            Sha2Fn::X86Sha256msg2 => "llvm.x86.sha256msg2",
+            Sha2Fn::X86Sha256rnds2 => "llvm.x86.sha256rnds2",
             Sha2Fn::Sha512h => "llvm.aarch64.crypto.sha512h",
             Sha2Fn::Sha512h2 => "llvm.aarch64.crypto.sha512h2",
             Sha2Fn::Sha512su0 => "llvm.aarch64.crypto.sha512su0",
@@ -111,7 +120,8 @@ impl Sha2Fn {
     /// lanes for SHA-512.
     pub fn shape(self) -> IntShape {
         match self {
-            Sha2Fn::Sha256h | Sha2Fn::Sha256h2 | Sha2Fn::Sha256su0 | Sha2Fn::Sha256su1 => IntShape::V4I32,
+            Sha2Fn::Sha256h | Sha2Fn::Sha256h2 | Sha2Fn::Sha256su0 | Sha2Fn::Sha256su1
+            | Sha2Fn::X86Sha256msg1 | Sha2Fn::X86Sha256msg2 | Sha2Fn::X86Sha256rnds2 => IntShape::V4I32,
             Sha2Fn::Sha512h | Sha2Fn::Sha512h2 | Sha2Fn::Sha512su0 | Sha2Fn::Sha512su1 => IntShape::V2I64,
         }
     }
@@ -119,8 +129,8 @@ impl Sha2Fn {
     /// How many vector operands it takes.
     pub fn vectors(self) -> usize {
         match self {
-            Sha2Fn::Sha256su0 | Sha2Fn::Sha512su0 => 2,
-            Sha2Fn::Sha256h | Sha2Fn::Sha256h2 | Sha2Fn::Sha256su1
+            Sha2Fn::Sha256su0 | Sha2Fn::X86Sha256msg1 | Sha2Fn::X86Sha256msg2 | Sha2Fn::Sha512su0 => 2,
+            Sha2Fn::Sha256h | Sha2Fn::Sha256h2 | Sha2Fn::Sha256su1 | Sha2Fn::X86Sha256rnds2
             | Sha2Fn::Sha512h | Sha2Fn::Sha512h2 | Sha2Fn::Sha512su1 => 3,
         }
     }
@@ -191,6 +201,24 @@ impl<A: Allocator + Clone, S: Sink<A>> Lanes<'_, A, S> {
         let v = self.b.insert(like, lo, 0);
         self.b.insert(v, hi, 1)
     }
+
+    /// Four 32-bit lanes of vector `v`.
+    fn lanes4(&mut self, v: Value) -> [Value; 4] {
+        [
+            self.b.extract(v, 0),
+            self.b.extract(v, 1),
+            self.b.extract(v, 2),
+            self.b.extract(v, 3),
+        ]
+    }
+
+    /// A four-lane vector of `like`'s type.
+    fn vector4(&mut self, like: Value, [l0, l1, l2, l3]: [Value; 4]) -> Value {
+        let v = self.b.insert(like, l0, 0);
+        let v = self.b.insert(v, l1, 1);
+        let v = self.b.insert(v, l2, 2);
+        self.b.insert(v, l3, 3)
+    }
 }
 
 /// `f` of `ops` (its [`Sha2Fn::vectors`] LIR vectors of its shape, `Vd` first): the result, an
@@ -210,6 +238,77 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, f: Sha2Fn,
     let ty = Ty::scalar(f.shape().elem());
     let mut l = Lanes { b, ty };
     Some(match f {
+        Sha2Fn::X86Sha256msg1 => {
+            let &[a, b] = ops else { return None };
+            let [w0, w1, w2, w3] = l.lanes4(a);
+            let w4 = l.b.extract(b, 0);
+            let s0 = l.small_sigma(w1, 7, 18, 3);
+            let r0 = l.add(w0, s0);
+            let s1 = l.small_sigma(w2, 7, 18, 3);
+            let r1 = l.add(w1, s1);
+            let s2 = l.small_sigma(w3, 7, 18, 3);
+            let r2 = l.add(w2, s2);
+            let s3 = l.small_sigma(w4, 7, 18, 3);
+            let r3 = l.add(w3, s3);
+            l.vector4(a, [r0, r1, r2, r3])
+        }
+        Sha2Fn::X86Sha256msg2 => {
+            let &[a, b] = ops else { return None };
+            let [a0, a1, a2, a3] = l.lanes4(a);
+            let w14 = l.b.extract(b, 2);
+            let w15 = l.b.extract(b, 3);
+            let s0 = l.small_sigma(w14, 17, 19, 10);
+            let r0 = l.add(a0, s0);
+            let s1 = l.small_sigma(w15, 17, 19, 10);
+            let r1 = l.add(a1, s1);
+            let s2 = l.small_sigma(r0, 17, 19, 10);
+            let r2 = l.add(a2, s2);
+            let s3 = l.small_sigma(r1, 17, 19, 10);
+            let r3 = l.add(a3, s3);
+            l.vector4(a, [r0, r1, r2, r3])
+        }
+        Sha2Fn::X86Sha256rnds2 => {
+            let &[cdgh, abef, wk] = ops else { return None };
+            let [h0, g0, d0, c0] = l.lanes4(cdgh);
+            let [f0, e0, b0, a0] = l.lanes4(abef);
+            let wk0 = l.b.extract(wk, 0);
+            let wk1 = l.b.extract(wk, 1);
+            // Round 0.
+            let ef0 = l.and(e0, f0);
+            let ne0 = l.not(e0);
+            let neg0 = l.and(ne0, g0);
+            let ch0 = l.xor(ef0, neg0);
+            let ab0 = l.and(a0, b0);
+            let ac0 = l.and(a0, c0);
+            let bc0 = l.and(b0, c0);
+            let abac0 = l.xor(ab0, ac0);
+            let maj0 = l.xor(abac0, bc0);
+            let sig1_0 = l.three_rotations(e0, [6, 11, 25]);
+            let sig0_0 = l.three_rotations(a0, [2, 13, 22]);
+            let t1_0 = l.add3(ch0, sig1_0, wk0);
+            let t1_0 = l.add(t1_0, h0);
+            let a1 = l.add3(t1_0, maj0, sig0_0);
+            let e1 = l.add(t1_0, d0);
+            let (b1, c1, d1, f1, g1, h1) = (a0, b0, c0, e0, f0, g0);
+            // Round 1.
+            let ef1 = l.and(e1, f1);
+            let ne1 = l.not(e1);
+            let neg1 = l.and(ne1, g1);
+            let ch1 = l.xor(ef1, neg1);
+            let ab1 = l.and(a1, b1);
+            let ac1 = l.and(a1, c1);
+            let bc1 = l.and(b1, c1);
+            let abac1 = l.xor(ab1, ac1);
+            let maj1 = l.xor(abac1, bc1);
+            let sig1_1 = l.three_rotations(e1, [6, 11, 25]);
+            let sig0_1 = l.three_rotations(a1, [2, 13, 22]);
+            let t1_1 = l.add3(ch1, sig1_1, wk1);
+            let t1_1 = l.add(t1_1, h1);
+            let a2 = l.add3(t1_1, maj1, sig0_1);
+            let e2 = l.add(t1_1, d1);
+            let (b2, f2) = (a1, e1);
+            l.vector4(cdgh, [f2, e2, b2, a2])
+        }
         Sha2Fn::Sha512h => {
             let &[w, x, y] = ops else { return None };
             let [w0, w1] = l.lanes(w);

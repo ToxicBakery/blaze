@@ -1834,9 +1834,14 @@ using alloc: Alloc<'a> {
         Ok(true)
     }
 
+    #[inline]
+    pub(super) fn strict_alloc_regions(&self) -> bool {
+        self.body.blaze_edition.is_some_and(blaze_typeck::BlazeEdition::forces_auto_drop_with)
+    }
+
     // Guard both the written projection and any known owner behind a dereference.
     fn forbid_active_provider_mutation(&mut self, dest: PlaceId) -> Result<Option<PlaceId>, BuildError> {
-        if self.work.0.alloc_scopes.is_empty() {
+        if !self.strict_alloc_regions() || self.work.0.alloc_scopes.is_empty() {
             return Ok(Some(dest));
         }
         let row = self.place_row(dest)?;
@@ -2166,7 +2171,11 @@ using alloc: Alloc<'a> {
             let is_bump_alloc = self.adts.is_bump_alloc(context_ty, self.subst.ground);
             let needs_drop = needs_drop
                 || (is_bump_alloc && self.bump_payload_needs_drop(value, context_ty, explicit, row, context)?);
-            let region = if explicit.is_some() { None } else { scope.map(|s| s.region) };
+            let region = if explicit.is_some() || !self.strict_alloc_regions() {
+                None
+            } else {
+                scope.map(|s| s.region)
+            };
             if explicit.is_some() || is_bump_alloc {
                 self.air.0.locals.get_mut(binding.index()).ok_or(malformed("an AIR region binding"))?.region_alloc = true;
             }
@@ -2220,7 +2229,7 @@ using alloc: Alloc<'a> {
         if row.parent.is_none() {
             // Stage B reads one binding per root local, across all its drop sites.
             let decl = self.air.0.locals.get_mut(row.local.index()).ok_or(malformed("an AIR drop local"))?;
-            if decl.drop_context.is_some_and(|old| old.binding != binding) {
+            if self.strict_alloc_regions() && decl.drop_context.is_some_and(|old| old.binding != binding) {
                 let Some(origin_region) = region else {
                     return Err(BuildError::UnsupportedSig { what: WRONG_ALLOC_DROP });
                 };
@@ -2229,7 +2238,9 @@ using alloc: Alloc<'a> {
                 };
                 return Ok(self.unresolved_drop(place, DropRefusal::WrongAllocator(wrong)));
             }
-            decl.drop_context = Some(DropContext { binding, slot: binding.0 });
+            if decl.drop_context.is_none() || self.strict_alloc_regions() {
+                decl.drop_context = Some(DropContext { binding, slot: binding.0 });
+            }
         }
         Ok(resolved)
     }
