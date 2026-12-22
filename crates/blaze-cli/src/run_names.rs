@@ -2030,6 +2030,8 @@ pub(crate) fn names_in<'n>(
     let made = names_records_envs(cx, root, scope, trees, corrected, procs, std::vec::Vec::new_in(Global), envs, Some(snapshot), None, frame, heap.alloc()).map_err(|error| match error {
         NamesError::Items { at, why } => NamesInError::Items { crate_name: rows.get(at).map_or("?", |&world_at| CrateGraph::name(list, world_at)), why },
     })?;
+    let toolchain_flags = frame.alloc_slice_from_iter(rows.iter().map(|&world_at| list.toolchain(world_at)));
+    made.records.name_toolchain_crates(toolchain_flags);
     Ok(NamesRecords { records: made.records, frame, lang_crates: lang, body_sources: Some(made.sources), impl_shelf })
 }
 

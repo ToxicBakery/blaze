@@ -416,9 +416,7 @@ pub(crate) fn read_script_files(
         }
     }
     let script_rel = script_root.trim_start_matches("./");
-    if let Some((parent, _)) = script_rel.rsplit_once('/').filter(|(parent, _)| {
-        !parent.is_empty() && *parent != "src" && !parent.starts_with("src/")
-    }) {
+    if let Some(parent) = blaze_proc_macro::script_unit::script_dedicated_dir(script_rel) {
         let mut stack: std::vec::Vec<String, Global> = std::vec::Vec::new_in(Global);
         stack.push(String::from(parent));
         while let Some(dir_rel) = stack.pop() {
@@ -439,6 +437,138 @@ pub(crate) fn read_script_files(
                 } else if edition::is_source_path(name) {
                     record_file(&child, rows)?;
                 }
+            }
+        }
+    }
+    // Walk transitive `mod` and `include*!` targets from `script_root` so edits to included
+    // files invalidate the build-script stamp rows.
+    let root_ro = root.read_only();
+    let mut transitive: std::vec::Vec<String, Global> = std::vec::Vec::new_in(Global);
+    collect_transitive_script_inputs(&cx, &root_ro, dir, script_rel, frame, &mut transitive)?;
+    for rel in transitive {
+        record_file(&rel, rows)?;
+    }
+    Ok(())
+}
+
+/// Normalize a package-relative path with lexical `.` and `..` resolution.
+/// Return `None` when the path escapes the package root or contains invalid components.
+fn normalize_package_rel(rel: &std::path::Path) -> Option<String> {
+    use std::path::Component;
+    let mut parts: std::vec::Vec<&str, Global> = std::vec::Vec::new_in(Global);
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(name) => {
+                let text = name.to_str()?;
+                if text.is_empty() {
+                    return None;
+                }
+                parts.push(text);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    Some(out)
+}
+
+/// Read an optional file from the checkout view. Return `Ok(false)` when absent.
+fn try_read_digest_input(
+    cx: &Cx,
+    root: &Dir<bstd::fs::ReadOnly>,
+    path: &str,
+    bytes: &mut Bytes<'_>,
+) -> Result<bool, CliError> {
+    let Ok(rel_path) = Path::new(path) else {
+        return Ok(false);
+    };
+    bytes.clear();
+    if let Some(tree) = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing()) {
+        let read = tree
+            .read_file(rel_path.as_str(), bytes)
+            .map_err(|why| CliError::MacroFiles(MacroFilesError::ReadStopped { at: String::from(rel_path.as_str()), why }))?;
+        return Ok(matches!(read, crate::source_tree::Lookup::Hit(Some(_))));
+    }
+    match root.read_all(cx, &rel_path, bytes) {
+        Ok(_) => Ok(true),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Collect transitive `mod`, `include!`, `include_str!`, and `include_bytes!` paths of a
+/// build script through `blaze_proc_macro::script_unit::script_modules`, matching
+/// `script_unit::script_files_digest`.
+fn collect_transitive_script_inputs(
+    cx: &Cx,
+    root: &Dir<bstd::fs::ReadOnly>,
+    dir: &str,
+    script_rel: &str,
+    scratch: &Frame,
+    out: &mut std::vec::Vec<String, Global>,
+) -> Result<(), CliError> {
+    use blaze_proc_macro::script_unit::{ScriptInput, script_modules};
+
+    let Some(root_norm) = normalize_package_rel(std::path::Path::new(script_rel)) else {
+        return Ok(());
+    };
+    let mut scanned = std::collections::BTreeSet::<(String, bool)>::new();
+    let mut discovered = std::collections::BTreeSet::<String>::new();
+    let mut pending: std::vec::Vec<(String, bool), Global> = std::vec::Vec::new_in(Global);
+    pending.push((root_norm, true));
+    let mut bytes = Bytes::new_in(scratch, "script transitive module scan");
+    let mut steps_left = 1_048_576usize;
+    while let Some((rel, explicit_path_anchor)) = pending.pop() {
+        if !scanned.insert((rel.clone(), explicit_path_anchor)) {
+            continue;
+        }
+        let path = under_in(dir, &rel, scratch);
+        if !try_read_digest_input(cx, root, path.as_str(), &mut bytes)? {
+            continue;
+        }
+        let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
+            continue;
+        };
+        let mut next_items: std::vec::Vec<(String, Option<bool>), Global> = std::vec::Vec::new_in(Global);
+        let scan_res = script_modules(std::path::Path::new(&rel), explicit_path_anchor, text, |candidate, input| {
+            steps_left = steps_left.checked_sub(1).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "script file walk limit exceeded")
+            })?;
+            if let Some(norm) = normalize_package_rel(candidate) {
+                let anchor = match input {
+                    ScriptInput::Module { explicit } => Some(explicit),
+                    ScriptInput::IncludeSource => Some(true),
+                    ScriptInput::IncludeData => None,
+                };
+                next_items.push((norm, anchor));
+            }
+            Ok(())
+        });
+        if scan_res.is_err() {
+            continue;
+        }
+        for (cand, anchor) in next_items {
+            let cand_path = under_in(dir, &cand, scratch);
+            if !try_read_digest_input(cx, root, cand_path.as_str(), &mut bytes)? {
+                continue;
+            }
+            if discovered.insert(cand.clone()) {
+                out.push(cand.clone());
+            }
+            if let Some(next_anchor) = anchor {
+                pending.push((cand, next_anchor));
             }
         }
     }
@@ -518,9 +648,7 @@ pub(crate) fn script_files_digest_in_dir<'f>(
         }
     }
     let script_rel = script_root.trim_start_matches("./");
-    if let Some((parent, _)) = script_rel.rsplit_once('/').filter(|(parent, _)| {
-        !parent.is_empty() && *parent != "src" && !parent.starts_with("src/")
-    }) {
+    if let Some(parent) = blaze_proc_macro::script_unit::script_dedicated_dir(script_rel) {
         let mut stack: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(scratch));
         stack.push(blaze_own::String::from_str_in(parent, scratch));
         while let Some(dir_rel) = stack.pop() {
@@ -538,6 +666,11 @@ pub(crate) fn script_files_digest_in_dir<'f>(
                 }
             }
         }
+    }
+    let mut transitive: std::vec::Vec<String, Global> = std::vec::Vec::new_in(Global);
+    collect_transitive_script_inputs(cx, root, dir, script_rel, scratch, &mut transitive)?;
+    for rel in &transitive {
+        add_path(rel.as_str());
     }
     rel_paths.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     rel_paths.dedup_by(|a, b| a.as_str() == b.as_str());
@@ -702,6 +835,63 @@ mod tests {
         }
         assert_missing("missing.rs", script_files_digest_in_dir(&cx, &root_ro, "", "missing.rs", &out_frame, &scratch));
         assert_missing("missing", package_files_digest_in_dir(&cx, &root_ro, "missing", &out_frame, &scratch));
+    }
+
+    #[test]
+    fn script_digest_in_dir_matches_script_unit_for_include_targets() {
+        let dir = std::env::temp_dir().join(std::format!(
+            "blaze-script-include-digest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        let pkg = ws.join("pkg");
+        let sub = pkg.join("src/generated");
+        let created = std::fs::create_dir_all(&sub);
+        assert!(created.is_ok(), "create test directory");
+        assert!(std::fs::write(pkg.join("Cargo.toml"), b"[package]\nname = \"pkg\"\n").is_ok());
+        assert!(
+            std::fs::write(
+                pkg.join("build.rs"),
+                b"include!(\"src/generated/defs.rs\");\nfn main() {}\n",
+            )
+            .is_ok()
+        );
+        assert!(
+            std::fs::write(sub.join("defs.rs"), b"const FLAG: &str = include_str!(\"tag.txt\");\n")
+                .is_ok()
+        );
+        assert!(std::fs::write(sub.join("tag.txt"), b"v1\n").is_ok());
+        assert!(std::fs::write(pkg.join("src/lib.rs"), b"pub fn untouched() {}\n").is_ok());
+
+        let expected = match blaze_proc_macro::script_unit::script_files_digest(&pkg, "build.rs") {
+            Ok(hex) => hex,
+            Err(err) => panic!("script_files_digest failed: {err}"),
+        };
+        let Ok(io) = bstd::io::Io::native(bstd::io::NativeWorld {
+            root: &dir,
+            threads: 1,
+            env: bstd::env::Vars::given(Default::default()),
+            args: bstd::args::ArgList::given(Default::default()),
+            host_name: Default::default(),
+            seed: Some(24),
+            above: 0,
+            limits: bstd::io::Limits::USUAL,
+        }) else {
+            panic!("native io");
+        };
+        let Ok(cx) = io.cx(bstd::test::BUDGET, 4 << 20) else { panic!("cx") };
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
+        let Ok(ws_path) = Path::new("ws") else { panic!("bstd path") };
+        let Ok(root_rw) = fs.open_dir(&cx, &ws_path) else { panic!("open ws dir") };
+        let Ok(out_frame) = Frame::new(bstd::mem::Tag::Other) else { panic!("out_frame") };
+        let Ok(scratch) = Frame::new(bstd::mem::Tag::Other) else { panic!("scratch") };
+        let got = match script_files_digest_in_dir(&cx, &root_rw.read_only(), "pkg", "build.rs", &out_frame, &scratch) {
+            Ok(hex) => hex,
+            Err(err) => panic!("script_files_digest_in_dir failed: {err}"),
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, expected.as_str(), "plan digest must match run digest for include! scripts");
     }
 
     #[test]

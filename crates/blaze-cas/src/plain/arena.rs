@@ -287,7 +287,7 @@ impl Arena {
             self.runs.try_append(RunAt { start: self.entries(), len: AtomicU32::new(0) })
                 .map_err(reserve("runs past those reserved", 1))?;
         }
-        let run = self.runs.get(published).ok_or(LentError::ArenaReserve {
+        let run = self.runs.get(published).ok_or_else(|| LentError::ArenaReserve {
             what: "the next reserved run slot", wanted: 1, why: None,
         })?;
         let start = self.entries.try_extend_from_slice(sorted)

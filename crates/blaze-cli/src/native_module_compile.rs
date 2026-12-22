@@ -3228,12 +3228,13 @@ fn native_module_flight<T>(
     mut probe: impl FnMut() -> Result<Option<T>, SelfCompileError>,
     compile: impl FnOnce() -> Result<T, SelfCompileError>,
 ) -> Result<T, SelfCompileError> {
-    use crate::single_flight::{FlightKey, FlightKind, FlightRunError, OsSingleFlight};
+    use crate::single_flight::{FlightKey, FlightKind, FlightRunError, OsSingleFlight, SingleFlightLimits};
     let (kind, domain) = match mode {
         CompileMode::BuildScript => (FlightKind::ScriptKey, "blaze-cli build script flight 1"),
         CompileMode::ProcMacro => (FlightKind::ProcMacroKey, "blaze-cli proc macro flight 1"),
     };
-    let flight = OsSingleFlight::new(store.to_path_buf(), Default::default());
+    // Wait on an active leader until lock release or cancellation.
+    let flight = OsSingleFlight::new(store.to_path_buf(), SingleFlightLimits::wait_until_cancelled());
     let flight_key = FlightKey { kind, digest: ContentId::of(domain, key.as_bytes()).0 };
     flight.execute_or_wait(
         flight_key,
@@ -3972,11 +3973,15 @@ pub(crate) fn compile_proc_macro(
         // sources. Never publish a different source under the caller's key.
         let unit_idx = identity.with_id(|id| {
             use blaze_proc_macro::module::Source;
-            if let Source::Git { path, .. } = id.source {
+            if let Source::Git { commit, path } = id.source {
                 let folders = blaze_world::procs::git_folders(store)
                     .map_err(|e| SelfCompileError::StoreError(std::format!("listing proc-macro git folders: {e}")))?;
                 let package = std::format!("{} {}", id.name, id.version);
-                if folders.get(&package).map(std::string::String::as_str) != Some(path) {
+                let commit_key = std::format!("{package} {commit}");
+                // Reject a conflict only when the store already records another folder.
+                if let Some(known) = folders.get(&commit_key).or_else(|| folders.get(&package))
+                    && known.as_str() != path
+                {
                     return Err(SelfCompileError::StoreError(std::format!("proc-macro git folder changed for {package}")));
                 }
             }

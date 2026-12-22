@@ -301,6 +301,17 @@ pub(crate) fn lang_places_of(
             }
         }
     }
+    // When checking a member provider's own test unit (place 0), dev-dependencies (e.g.
+    // `blaze-sim` -> `blaze-own` lib) can pull a second copy of the exact same member package
+    // into `readers`. Keep place 0 and skip the duplicate linked copy of the same member package.
+    let root_provider = readers.first().and_then(|&(at, seen)| {
+        if matches!(seen, Seen::Linked { toolchain: true }) {
+            return None;
+        }
+        let name = list.name(at);
+        let pkg = list.member_package(at)?;
+        providers.iter().find(|&&(package, lib, _, _)| package == pkg && lib == name).map(|&(package, lib, _, _)| (package, lib))
+    });
     for place in checked.lang_places() {
         let (at, seen) = readers[place];
         if matches!(seen, Seen::Linked { toolchain: true }) {
@@ -309,6 +320,12 @@ pub(crate) fn lang_places_of(
             if shadowed || (!sysroot.contains(&Some(at)) && !is_lang_crate_name(name)) {
                 continue;
             }
+        } else if place != 0
+            && let Some((root_pkg, root_lib)) = root_provider
+            && list.member_package(at) == Some(root_pkg)
+            && list.name(at) == root_lib
+        {
+            continue;
         }
         emit(place);
     }

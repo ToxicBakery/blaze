@@ -675,9 +675,7 @@ struct PosixNativeSliceWriter<'a> {
     path: &'a str,
     shared: SharedAlloc<'static>,
     #[cfg(target_os = "linux")]
-    cx: &'a Cx,
-    #[cfg(target_os = "linux")]
-    lanes: Vec<bstd::sync::Lock<Option<LinuxSliceLane>>, SharedAlloc<'static>>,
+    lanes: Vec<blaze_core::lock::Lock<Option<LinuxSliceLane>>, SharedAlloc<'static>>,
     #[cfg(target_os = "macos")]
     writer: NativeSliceWriter<'static>,
 }
@@ -730,8 +728,8 @@ impl<'a> PosixNativeSliceWriter<'a> {
                     .clamp(1, 16)
             });
             let mut ring_lanes = Vec::with_capacity_in(lanes, sink.shared);
-            ring_lanes.resize_with(lanes, || bstd::sync::Lock::new("export: fixed write ring", None));
-            Ok(Self { fd, path: sink.output_path, shared: sink.shared, cx: sink.cx, lanes: ring_lanes })
+            ring_lanes.resize_with(lanes, || blaze_core::lock::Lock::new("export: fixed write ring", None));
+            Ok(Self { fd, path: sink.output_path, shared: sink.shared, lanes: ring_lanes })
         }
         #[cfg(target_os = "macos")]
         {
@@ -775,8 +773,7 @@ impl BulkSliceWriter for PosixNativeSliceWriter<'_> {
             let stripe = offset / Cast::<usize, u64>::widen(LinuxSliceLane::SLOT_BYTES);
             let lane = stripe.checked_rem(Cast::<usize, u64>::widen(self.lanes.len())).ok_or(OutputIoWorkerError::SliceRange)?;
             let index = usize::try_from(lane).map_err(|_| OutputIoWorkerError::SliceRange)?;
-            let mut slot = self.lanes.get(index).ok_or(OutputIoWorkerError::SliceRange)?.lock(self.cx)
-                .map_err(OutputIoWorkerError::WriteRingStopped)?;
+            let mut slot = self.lanes.get(index).ok_or(OutputIoWorkerError::SliceRange)?.lock();
             let lane = match &mut *slot {
                 Some(lane) => lane,
                 vacant => vacant.insert(LinuxSliceLane::new(self.fd.fd()).map_err(error)?),

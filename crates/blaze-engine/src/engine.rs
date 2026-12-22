@@ -573,6 +573,28 @@ impl Row<'_> {
         };
         Ok((digest, compared))
     }
+
+    /// Updates the observed digest of `id` in place when a Bloom-masked wake proved this
+    /// row stands under the new cell digest.
+    pub(crate) fn refresh_read(&mut self, id: &CellId, digest: ContentId) {
+        if self.by_cell.len() == self.reads.len() {
+            let (at, _) = crate::last::search(self.by_cell.len(), |i| {
+                let Some(&pos) = self.by_cell.get(i) else { return core::cmp::Ordering::Equal };
+                read_at(&self.reads, pos).map_or(core::cmp::Ordering::Equal, |(cell, _)| cell.cmp(id))
+            });
+            if let Some(i) = at
+                && let Some(&pos) = self.by_cell.get(i)
+                && let Ok(idx) = usize::try_from(pos)
+                && let Some(entry) = self.reads.get_mut(idx)
+            {
+                entry.1 = digest;
+                return;
+            }
+        }
+        if let Some(entry) = self.reads.iter_mut().find(|(cell, _)| cell == id) {
+            entry.1 = digest;
+        }
+    }
 }
 
 /// The most reads one row holds (rule 18): the rows form's cap, so every form refuses alike.
@@ -4074,6 +4096,22 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
             if self.plant == Plant::OwedForgotten {
                 self.view.forget_owed_cells();
+            }
+        }
+        // A Bloom-masked wake proved each skipped reader is unaffected by the cell's new
+        // digest. Refresh observed digests on rows put in this request so compact BEP9
+        // write does not reject a settled Bloom-skipped edge as stale.
+        if !self.bloom_skipped_by_cell.is_empty() {
+            for (id, readers) in self.bloom_skipped_by_cell.iter() {
+                if self.view.is_owed_cell(id) {
+                    continue;
+                }
+                let digest = self.view.digest(id);
+                for &NameKey(reader) in readers.iter() {
+                    if self.view.row_now(reader).is_some_and(|row| row.serial == self.serial) {
+                        self.view.refresh_bloom_skipped_read(reader, *id, digest);
+                    }
+                }
             }
         }
         // The owed rows held (invariant 13): each owed task whose row is under today's key. The

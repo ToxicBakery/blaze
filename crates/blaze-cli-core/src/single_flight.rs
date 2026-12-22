@@ -147,9 +147,16 @@ pub struct SingleFlightLimits {
     pub max_polls: u32,
 }
 
+impl SingleFlightLimits {
+    /// Production peers wait until lock release or cancellation. Tests pass finite bounds.
+    pub const fn wait_until_cancelled() -> Self {
+        Self { max_wait_ms: u64::MAX, poll_interval_ms: 20, max_polls: u32::MAX }
+    }
+}
+
 impl Default for SingleFlightLimits {
     fn default() -> Self {
-        Self { max_wait_ms: 300_000, poll_interval_ms: 20, max_polls: 15_000 }
+        Self::wait_until_cancelled()
     }
 }
 
@@ -201,10 +208,12 @@ impl Negotiation {
         plant: SingleFlightPlant,
     ) -> Result<FlightStep, FlightError> {
         let waited = self.polls != 0;
+        let bounded_wait = limits.max_wait_ms != u64::MAX;
+        let bounded_polls = limits.max_polls != u32::MAX;
         if backend.is_cancelled() {
             return Err(FlightError::Cancelled);
         }
-        if waited && backend.now_ms() > self.deadline_ms {
+        if waited && bounded_wait && backend.now_ms() > self.deadline_ms {
             return Err(FlightError::WaitLimit { polls: self.polls });
         }
         let hit = if waited { FlightDecision::SavedAfterWait } else { FlightDecision::CacheHit };
@@ -234,11 +243,15 @@ impl Negotiation {
             }
             return Ok(FlightStep::Done(FlightDecision::CompileAsLeader { waited }));
         }
-        let remaining = self.deadline_ms.saturating_sub(backend.now_ms());
-        if self.polls == limits.max_polls || remaining == 0 {
+        let remaining = if bounded_wait {
+            self.deadline_ms.saturating_sub(backend.now_ms())
+        } else {
+            limits.poll_interval_ms.max(1)
+        };
+        if (bounded_polls && self.polls == limits.max_polls) || (bounded_wait && remaining == 0) {
             return Err(FlightError::WaitLimit { polls: self.polls });
         }
-        self.polls += 1;
+        self.polls = self.polls.saturating_add(1);
         Ok(FlightStep::Sleep(limits.poll_interval_ms.max(1).min(remaining)))
     }
 }
@@ -382,6 +395,7 @@ impl OsSingleFlight {
             started: Instant::now(),
             cancel: CancelToken::active(),
             waited: false,
+            next_log_ms: 60_000,
             probe: RefCell::new((
                 || match probe() {
                     Ok(value) => value.map(Ok),
@@ -422,6 +436,7 @@ struct OsBackend<P, T> {
     started: Instant,
     cancel: CancelToken,
     waited: bool,
+    next_log_ms: u64,
     probe: RefCell<(P, Option<T>)>,
 }
 
@@ -453,6 +468,15 @@ impl<P: FnMut() -> Option<T>, T> FlightBackend for OsBackend<P, T> {
         if !self.waited {
             self.waited = true;
             record_waited();
+        }
+        let elapsed_ms = self.now_ms();
+        if elapsed_ms >= self.next_log_ms {
+            std::eprintln!(
+                "blaze: single-flight wait on {} ({}s)",
+                self.path.display(),
+                elapsed_ms / 1_000
+            );
+            self.next_log_ms = elapsed_ms.saturating_add(60_000);
         }
         blaze_core::busy::wait(ms.saturating_mul(1_000_000));
     }
@@ -728,6 +752,27 @@ mod tests {
         assert!(matches!(result, Err(FlightError::WaitLimit { polls: 1 })));
         assert_eq!(peer.now_ms(), 1);
         assert_eq!(kernel.holder, Some(0));
+    }
+
+    #[test]
+    fn default_limits_wait_past_old_bound_until_commit() -> Result<(), FlightError> {
+        let mut kernel = Kernel { holder: Some(0), committed: false };
+        let mut time_ms = 0;
+        let limits = SingleFlightLimits::default();
+        let mut planner = Negotiation::new(0, limits);
+        let mut peer = Peer { kernel: &mut kernel, id: 1, time_ms: &mut time_ms };
+        for _ in 0..20_000 {
+            match planner.step(&mut peer, KEY, limits, SingleFlightPlant::None)? {
+                FlightStep::Sleep(ms) => peer.sleep_step(ms),
+                FlightStep::Done(decision) => panic!("unexpected decision before commit: {decision:?}"),
+            }
+        }
+        assert!(peer.now_ms() >= 400_000);
+        peer.kernel.committed = true;
+        peer.kernel.holder = None;
+        let done = planner.step(&mut peer, KEY, limits, SingleFlightPlant::None)?;
+        assert!(matches!(done, FlightStep::Done(FlightDecision::SavedAfterWait)));
+        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]

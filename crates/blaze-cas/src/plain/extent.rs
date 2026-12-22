@@ -79,6 +79,23 @@ pub struct ExtentSpec {
     pub extent: ExtentRef,
 }
 
+#[derive(Clone, Copy)]
+enum SpecEncodeError {
+    Misaligned,
+    InvalidSpec,
+    Manifest(ManifestError),
+}
+
+impl SpecEncodeError {
+    fn into_extent(self) -> ExtentError {
+        match self {
+            Self::Misaligned => ExtentError::Misaligned,
+            Self::InvalidSpec => ExtentError::InvalidSpec,
+            Self::Manifest(why) => manifest_error(why),
+        }
+    }
+}
+
 impl ExtentSpec {
     pub fn validate(self) -> Result<(), ExtentError> {
         if self.extent.alignment != STORE_EXTENT_ALIGNMENT {
@@ -90,26 +107,42 @@ impl ExtentSpec {
         Ok(())
     }
 
-    /// The authenticated manifest prefix, without any physical padding.
-    pub fn encode(self) -> Result<[u8; PREFIX], ExtentError> {
-        self.validate()?;
+    fn encode_spec(self) -> Result<[u8; PREFIX], SpecEncodeError> {
+        if self.extent.alignment != STORE_EXTENT_ALIGNMENT {
+            return Err(SpecEncodeError::Misaligned);
+        }
+        if self.extent.kind != self.family.kind() {
+            return Err(SpecEncodeError::InvalidSpec);
+        }
         let mut out = [0; PREFIX];
         let (header, body) = out.split_at_mut(MANIFEST_HEADER_LEN);
         let (contract, edge) = body.split_at_mut(EXTENT_CONTRACT_LEN);
-        contract.get_mut(..4).ok_or(ExtentError::InvalidSpec)?.copy_from_slice(&EXTENT_CONTRACT_TAG);
-        *contract.get_mut(4).ok_or(ExtentError::InvalidSpec)? = EXTENT_CONTRACT_REV;
-        *contract.get_mut(5).ok_or(ExtentError::InvalidSpec)? = self.family.tag();
-        contract.get_mut(8..40).ok_or(ExtentError::InvalidSpec)?.copy_from_slice(&self.schema.0);
-        contract.get_mut(40..).ok_or(ExtentError::InvalidSpec)?.copy_from_slice(&self.logical.0);
+        contract.get_mut(..4).ok_or(SpecEncodeError::InvalidSpec)?.copy_from_slice(&EXTENT_CONTRACT_TAG);
+        *contract.get_mut(4).ok_or(SpecEncodeError::InvalidSpec)? = EXTENT_CONTRACT_REV;
+        *contract.get_mut(5).ok_or(SpecEncodeError::InvalidSpec)? = self.family.tag();
+        contract.get_mut(8..40).ok_or(SpecEncodeError::InvalidSpec)?.copy_from_slice(&self.schema.0);
+        contract.get_mut(40..).ok_or(SpecEncodeError::InvalidSpec)?.copy_from_slice(&self.logical.0);
         edge.copy_from_slice(&ExtentEntry { extent: self.extent, startup: false }.encode());
         header.copy_from_slice(&UnifiedExtentManifest::encode(
             ExtentManifestMode::LocalStore, ManifestRole::StoreBundle, contract, edge,
-        ).map_err(manifest_error)?);
+        ).map_err(SpecEncodeError::Manifest)?);
         Ok(out)
+    }
+
+    /// The authenticated manifest prefix, without any physical padding.
+    pub fn encode(self) -> Result<[u8; PREFIX], ExtentError> {
+        self.encode_spec().map_err(SpecEncodeError::into_extent)
     }
 
     pub fn key(self) -> Result<Key, ExtentError> {
         prefix_key(&self.encode()?)
+    }
+
+    /// Compute the key for a decoded spec with no must-handle error.
+    pub(super) fn try_key(self) -> Option<Key> {
+        let Ok(prefix) = self.encode_spec() else { return None };
+        let Ok(header) = ManifestHeader::parse(&prefix) else { return None };
+        Some(Key(ContentId(header.root)))
     }
 
     pub fn decode(prefix: &[u8]) -> Result<Self, ExtentError> {
@@ -211,8 +244,8 @@ pub(super) fn seal_segment_parts(
     }
     let prefix = spec.encode()?;
     let key = prefix_key(&prefix)?;
-    head.get_mut(HEADER..HEADER + PREFIX).ok_or(ExtentError::LengthOverflow)?.copy_from_slice(&prefix);
-    head.get_mut(HEADER + PREFIX..).ok_or(ExtentError::LengthOverflow)?.fill(0);
+    head.get_mut(HEADER..HEADER + PREFIX).ok_or_else(|| ExtentError::LengthOverflow)?.copy_from_slice(&prefix);
+    head.get_mut(HEADER + PREFIX..).ok_or_else(|| ExtentError::LengthOverflow)?.fill(0);
     let described = format::seal_one(ns, key.0, EXTENT_TAG, head, data, tail).ok_or_else(|| ExtentError::LengthOverflow)?;
     Ok((key, described))
 }

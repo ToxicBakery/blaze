@@ -305,7 +305,7 @@ impl<A: Allocator + Clone> Plain<A> {
         if entry.tag != EXTENT_TAG {
             return Ok(None);
         }
-        let (verified, _, _) = self.found_payload(found).ok_or(ExtentError::Conflict)?;
+        let (verified, _, _) = self.found_payload(found).ok_or_else(|| ExtentError::Conflict)?;
         let loc = verified.extent_location(entry)?;
         if self.extents.row(&self.manifest, loc).is_none() || self.dropped.contains(&loc.segment) {
             return Ok(None);

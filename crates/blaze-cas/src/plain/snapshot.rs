@@ -343,7 +343,7 @@ struct Listed {
 
 impl Listed {
     fn mapped<P: Allocator + Clone>(plain: &Plain<P>, manifest_row: usize, at: usize, generation: Generation) -> Result<Self, SnapshotError> {
-        let verified = plain.try_mapped_at(at).ok_or(SnapshotError::NotWhole { generation: generation.0 })?;
+        let verified = plain.try_mapped_at(at).ok_or_else(|| SnapshotError::NotWhole { generation: generation.0 })?;
         let seg = *verified.seg();
         Ok(Self {
             manifest_row,

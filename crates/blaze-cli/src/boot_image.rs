@@ -3619,6 +3619,8 @@ mod tests {
             let disk = Io::simulated(SimWorld::new(seed, Limits::USUAL));
             let dir = disk.need_fs().expect("files").root();
             let before = disk.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("writer");
+            let nested = dir.subdir(&Path::new(".blaze/store/extents").expect("nested extents"));
+            materialize_record(&before, &nested, selected.record, &new_image).expect("publish under missing nested dir before crash");
             materialize_record(&before, &dir, selected.record, &new_image).expect("publish before crash");
             drop(before);
             assert!(disk.crash());
@@ -3627,6 +3629,11 @@ mod tests {
             assert_eq!(seen.look.kind, EntryKind::File);
             assert_eq!(seen.mode & 0o7777, READ_ONLY.bits());
             assert_eq!(dir.map_read(&after, &path).expect("map after crash").bytes(), new_image.as_slice());
+            let nested = dir.subdir(&Path::new(".blaze/store/extents").expect("nested extents"));
+            let nested_seen = nested.look(&after, &path).expect("inspect nested after crash");
+            assert_eq!(nested_seen.look.kind, EntryKind::File);
+            assert_eq!(nested_seen.mode & 0o7777, READ_ONLY.bits());
+            assert_eq!(nested.map_read(&after, &path).expect("map nested after crash").bytes(), new_image.as_slice());
         }
 
         // Sharing the extent across two launch contracts is valid. Replaying one

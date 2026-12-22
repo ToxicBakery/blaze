@@ -263,7 +263,9 @@ fn replay_inner(
         for row in frame.rows {
             let Some(loc) = location(row) else { return false };
             // The decoded family chooses the kind and alignment is fixed.
-            let Ok(key) = loc.spec.key() else { return false };
+            let Some(key) = loc.spec.try_key() else {
+                return false;
+            };
             visit(key, loc);
         }
     }

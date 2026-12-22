@@ -866,7 +866,6 @@ impl InFlightCrate {
     fn wait(&self, cx: &Cx, clock: &bstd::clock::Clock) -> Option<SharedSysrootCrate> {
         let _span = cx.span("crate scope: wait host sysroot crate singleflight");
         let wait_clock = WaitClock(clock);
-        let deadline = bounded_deadline(cx, &wait_clock, SYSROOT_SINGLEFLIGHT_WAIT);
         let parker = Arc::new(Parker::new());
         let mut registered = false;
         loop {
@@ -882,13 +881,24 @@ impl InFlightCrate {
                     }
                 }
             }
+            let deadline = bounded_deadline(cx, &wait_clock, SYSROOT_SINGLEFLIGHT_WAIT);
             match parker.park(
                 "crate scope: wait host sysroot crate singleflight",
                 Some(deadline),
                 &wait_clock,
             ) {
                 Ok(Waited::Ready(())) => continue,
-                Ok(Waited::Deadline) | Err(_) => return None,
+                Ok(Waited::Deadline) => {
+                    if cx.cancelled()
+                        || cx
+                            .deadline()
+                            .finite()
+                            .is_some_and(|dl| WaitClockTrait::now(&wait_clock) >= dl.get())
+                    {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
             }
         }
     }
@@ -1435,7 +1445,6 @@ impl InFlightSysroot {
     ) -> Result<OwnArc<ResolvedHostSysroot, SharedAlloc<'static>>, std::string::String> {
         let _span = cx.span("native compile: wait host sysroot singleflight");
         let wait_clock = WaitClock(clock);
-        let deadline = bounded_deadline(cx, &wait_clock, SYSROOT_SINGLEFLIGHT_WAIT);
         let parker = OwnArc::new_in(Parker::new(), shared);
         let mut registered = false;
         loop {
@@ -1454,6 +1463,7 @@ impl InFlightSysroot {
                     }
                 }
             }
+            let deadline = bounded_deadline(cx, &wait_clock, SYSROOT_SINGLEFLIGHT_WAIT);
             match parker.park(
                 "native compile: wait host sysroot singleflight",
                 Some(deadline),
@@ -1461,10 +1471,20 @@ impl InFlightSysroot {
             ) {
                 Ok(Waited::Ready(())) => continue,
                 Ok(Waited::Deadline) => {
-                    return Err(std::format!(
-                        "timed out after {}s waiting for host sysroot singleflight leader",
-                        SYSROOT_SINGLEFLIGHT_WAIT.as_secs()
-                    ));
+                    if cx.cancelled() {
+                        return Err(std::string::String::from(
+                            "cancelled while waiting for host sysroot singleflight leader",
+                        ));
+                    }
+                    if cx
+                        .deadline()
+                        .finite()
+                        .is_some_and(|dl| WaitClockTrait::now(&wait_clock) >= dl.get())
+                    {
+                        return Err(std::string::String::from(
+                            "caller deadline expired while waiting for host sysroot singleflight leader",
+                        ));
+                    }
                 }
                 Err(error) => {
                     return Err(std::format!(
@@ -2297,6 +2317,7 @@ struct DagQueue {
     exports: std::vec::Vec<Option<(CrateItemKey, Mapping)>>,
     in_flight: usize,
     left: usize,
+    completed: usize,
     failed: Option<std::string::String>,
 }
 
@@ -2380,6 +2401,7 @@ fn resolve_missing_sysroot_crates<'tc>(
             exports,
             in_flight: 0,
             left,
+            completed: 0,
             failed: None,
         },
     );
@@ -2391,24 +2413,72 @@ fn resolve_missing_sysroot_crates<'tc>(
     let per_crate_workers =
         core::num::NonZeroU32::new(per_crate_u32).unwrap_or(core::num::NonZeroU32::MIN);
 
+    struct InFlightGuard<'a> {
+        queue: &'a BlazeLock<DagQueue>,
+        woken: &'a BlazeSignal,
+        finished: bool,
+    }
+
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            if !self.finished {
+                let mut q = self.queue.lock();
+                q.in_flight = q.in_flight.saturating_sub(1);
+                if q.failed.is_none() {
+                    q.failed = Some(std::string::String::from(
+                        "host sysroot DAG worker panicked before completing crate",
+                    ));
+                }
+                self.woken.notify_all();
+            }
+        }
+    }
+
     let run_worker = |worker_cx: &Cx| {
         let _scratch_guard = SysrootScratchGuard::enter();
+        let wait_clock = WaitClock(clock);
         loop {
             let (at, snapshot_exports) = {
                 let mut q = queue.lock();
-                let should_wait =
-                    |q: &mut DagQueue| q.failed.is_none() && q.left > 0 && q.ready.is_empty() && q.in_flight > 0;
-                let timed_out = woken.wait_while_for(&mut q, should_wait, SYSROOT_DAG_WAIT);
-                if q.failed.is_some() || q.left == 0 {
-                    return;
-                }
-                if timed_out && q.ready.is_empty() {
-                    q.failed = Some(std::format!(
-                        "timed out after {}s waiting on host sysroot DAG dependencies",
-                        SYSROOT_DAG_WAIT.as_secs()
-                    ));
-                    woken.notify_all();
-                    return;
+                let mut last_completed = q.completed;
+                loop {
+                    let should_wait = |q: &mut DagQueue| {
+                        q.failed.is_none() && q.left > 0 && q.ready.is_empty() && q.in_flight > 0
+                    };
+                    let timed_out = woken.wait_while_for(&mut q, should_wait, SYSROOT_DAG_WAIT);
+                    if q.failed.is_some() || q.left == 0 {
+                        return;
+                    }
+                    if !q.ready.is_empty() || q.in_flight == 0 {
+                        break;
+                    }
+                    if timed_out {
+                        if worker_cx.cancelled() {
+                            q.failed = Some(std::string::String::from(
+                                "host sysroot DAG cancelled while waiting on upstream crates",
+                            ));
+                            woken.notify_all();
+                            return;
+                        }
+                        if worker_cx
+                            .deadline()
+                            .finite()
+                            .is_some_and(|dl| WaitClockTrait::now(&wait_clock) >= dl.get())
+                        {
+                            q.failed = Some(std::string::String::from(
+                                "caller deadline expired while waiting on host sysroot DAG dependencies",
+                            ));
+                            woken.notify_all();
+                            return;
+                        }
+                        if q.completed == last_completed {
+                            std::eprintln!(
+                                "blaze: waiting on {} in-flight host sysroot crate(s) ({} remaining)",
+                                q.in_flight, q.left
+                            );
+                        }
+                        last_completed = q.completed;
+                    }
                 }
                 let Some(at) = q.ready.pop() else {
                     q.failed = Some(std::string::String::from(
@@ -2429,6 +2499,7 @@ fn resolve_missing_sysroot_crates<'tc>(
                 }
                 (at, snap)
             };
+            let mut in_flight_guard = InFlightGuard { queue: &queue, woken: &woken, finished: false };
 
             // Coalesce with `Stage::Names` (or disk cache) via `HostSysrootBridge`'s per-crate
             // singleflight so `core` (and every other sysroot crate) is NEVER double-resolved
@@ -2506,12 +2577,14 @@ fn resolve_missing_sysroot_crates<'tc>(
 
             {
                 let mut q = queue.lock();
+                in_flight_guard.finished = true;
                 q.in_flight = q.in_flight.saturating_sub(1);
                 match outcome {
                     Ok(entry) => {
                         q.exports[at] = Some((entry.key, entry.exports.clone()));
                         q.results[at] = Some(entry);
                         q.left = q.left.saturating_sub(1);
+                        q.completed = q.completed.saturating_add(1);
                         for &dep_of in &dependents[at] {
                             q.blocked[dep_of] = q.blocked[dep_of].saturating_sub(1);
                             if q.blocked[dep_of] == 0 && q.results[dep_of].is_none() {

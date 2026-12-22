@@ -6070,7 +6070,7 @@ impl<A: Allocator + Clone> Plain<A> {
             return Err(PutError::Mismatch(two_values(&key, Holder::ThisProcess, entry.tag, kept, tag, value)));
         }
         if let Some((mapped, entry)) = self.find_in(core::slice::from_ref(&namespace), &key) {
-            let kept = self.maps.get(mapped).ok_or(PutError::NotWritable { namespace })?.payload(&entry);
+            let kept = self.maps.get(mapped).ok_or_else(|| PutError::NotWritable { namespace })?.payload(&entry);
             if same(&entry) && kept == value {
                 self.note_relied_mapped(mapped, key.0, entry.tag);
                 return Ok(Put::Same);
@@ -6078,7 +6078,7 @@ impl<A: Allocator + Clone> Plain<A> {
             return Err(PutError::Mismatch(two_values(&key, Holder::Committed, entry.tag, kept, tag, value)));
         }
         let sealed = self.sealed.get(at).map_or(0, |h| h.batch.bytes());
-        let held = self.held.get_mut(at).ok_or(PutError::NotWritable { namespace })?;
+        let held = self.held.get_mut(at).ok_or_else(|| PutError::NotWritable { namespace })?;
         let end = sealed.saturating_add(held.batch.bytes()).saturating_add(value.len().widen_to::<u64>());
         if end > OFFSET_MOST || aligned(end) > (usize::MAX >> 1).widen_to::<u64>() {
             return Err(PutError::TooLong { key, len: value.len().widen_to::<u64>() });

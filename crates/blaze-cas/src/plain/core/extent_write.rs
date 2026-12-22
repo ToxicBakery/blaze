@@ -40,8 +40,8 @@ impl<A: Allocator + Clone> Plain<A> {
             let overlap = self.needles().iter().map(<[u8]>::len).max().unwrap_or(0).saturating_sub(1);
             let start = prefix.len().saturating_sub(overlap);
             let mut boundary = self.alloc_vec();
-            boundary.extend_from_slice(prefix.get(start..).ok_or(ExtentError::LengthOverflow)?);
-            boundary.extend_from_slice(payload.get(..payload.len().min(overlap)).ok_or(ExtentError::LengthOverflow)?);
+            boundary.extend_from_slice(prefix.get(start..).ok_or_else(|| ExtentError::LengthOverflow)?);
+            boundary.extend_from_slice(payload.get(..payload.len().min(overlap)).ok_or_else(|| ExtentError::LengthOverflow)?);
             let parts = [(0, prefix), (start, boundary.as_slice()), (prefix.len(), payload)];
             let first = parts.into_iter().filter_map(|(base, part)| {
                 self.machine_at(part).map(|(at, needle)| (base.widen_to::<u64>() + at, needle))

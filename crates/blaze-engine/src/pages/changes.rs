@@ -3031,24 +3031,27 @@ impl PageJob<'_, '_, '_, '_, '_> {
                 };
                 MergedPage { index: self.index, base_len, new_len, key, bytes, records, changed }
             }
-            PageJobKind::Repage { buf } => match with alloc = local.handle() {
-                buf.finish_in(self.bits, self.index, out_alloc)?
-            } {
-                Some((bytes, records)) => {
-                    let new_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                    let key = content_key(&bytes);
-                    MergedPage { index: self.index, base_len: 0, new_len, key, bytes, records, changed: true }
+            PageJobKind::Repage { buf } => {
+                let finished = with alloc = local.handle() {
+                    buf.finish_in(self.bits, self.index, out_alloc)?
+                };
+                match finished {
+                    Some((bytes, records)) => {
+                        let new_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                        let key = content_key(&bytes);
+                        MergedPage { index: self.index, base_len: 0, new_len, key, bytes, records, changed: true }
+                    }
+                    None => MergedPage {
+                        index: self.index,
+                        base_len: 0,
+                        new_len: 0,
+                        key: Key::default(),
+                        bytes: SVec::new_in(alloc),
+                        records: PageMetadata::empty(alloc),
+                        changed: false,
+                    },
                 }
-                None => MergedPage {
-                    index: self.index,
-                    base_len: 0,
-                    new_len: 0,
-                    key: Key::default(),
-                    bytes: SVec::new_in(alloc),
-                    records: PageMetadata::empty(alloc),
-                    changed: false,
-                },
-            },
+            }
         })
     }
 }

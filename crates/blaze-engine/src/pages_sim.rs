@@ -1772,3 +1772,61 @@ fn bench_compact_answer_scale() {
         total_put_bytes
     );
 }
+
+#[test]
+fn cold_bloom_skipped_reader_encodes_compact_cleanly() {
+    use blaze_drive::key::{ABSENT, KINDS};
+    use crate::engine::{Answer, Buffer, Done, Edit, Engine, Everything, Planned, Plant, Stands, Tool, Tools};
+    use crate::overlay::ModBloom;
+
+    let a = alloc();
+    let tools = Tools([Tool(ContentId::of("cold-bloom-compact", b"v1")); KINDS]);
+    let file = name(Kind::FileItems, 9, 1);
+    let reader = name(Kind::BodyCheck, 9, 2);
+    let producer = name(Kind::ModuleScope, 9, 3);
+    let cell = CellId { of: producer, cell: Cell([7; 16]) };
+    let v1 = id(9, 1, 1);
+    let src = id(9, 0, 1);
+    let wave0 = Phase::new(Stage::Names, 0);
+    let wave1 = Phase::new(Stage::Names, 1);
+    let plan = [
+        Planned { name: reader, phase: wave0, file, source: src },
+        Planned { name: producer, phase: wave1, file, source: src },
+    ];
+    let files = [(file, &plan[..])];
+    let mut engine = Engine::new_in(
+        tools, Answer::new_in(a), &Edit { files: &files }, Everything, Plant::None, a,
+    ).require("open cold engine");
+    let mut buf = [Buffer::new_in(a)];
+    assert_eq!(engine.next_phase().require("wave0"), Some(wave0));
+    let reader_task = engine.tasks()[0];
+    buf[0].push(Done {
+        name: reader, key: reader_task.key, out: v1,
+        defines: Vec::new_in(a),
+        reads: Vec::from_slice_in(&[(cell, ABSENT)], a),
+        findings: 0, failed: false,
+    }, Stands::ByReads);
+    buf[0].reader_blooms.push((cell, reader, ModBloom(2)));
+    engine.merge(&mut buf).require("merge reader with bloom");
+    assert_eq!(engine.next_phase().require("wave1"), Some(wave1));
+    let producer_task = engine.tasks()[0];
+    buf[0].push(Done {
+        name: producer, key: producer_task.key, out: v1,
+        defines: Vec::from_slice_in(&[(cell.cell, v1)], a),
+        reads: Vec::new_in(a), findings: 0, failed: false,
+    }, Stands::ByReads);
+    buf[0].cell_masks.push((cell, 1));
+    engine.merge(&mut buf).require("merge producer with non-matching mask");
+    assert_eq!(engine.next_phase().require("done"), None);
+    let finished = engine.finish().require("finish cold engine");
+    let mut kept = Kept::new_in(a);
+    kept.answer = finished.answer;
+    let mut tasks = crate::TaskTable::new_in(a);
+    let encoded = crate::pages::encode_compact(&kept, &mut tasks, None, a).require("encode_compact");
+    let get = |key| encoded.puts.iter().find(|p| p.0 == key).map(|p| Sealed::hashed(key, &p.1));
+    let restored = decode(encoded.root, get, a).require("decode compact");
+    let row = restored.answer.rows.get(&reader).require("restored reader");
+    assert_eq!(row.reads.len(), 1);
+    assert_eq!(row.reads[0].1, v1);
+}
+

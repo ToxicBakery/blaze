@@ -1118,6 +1118,14 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         self.work.rows.get(&name).and_then(|slot| slot.as_ref())
     }
 
+    /// Refreshes the recorded digest of `cell` on an in-memory row put in this request
+    /// after a Bloom-masked wake proved `reader` stands.
+    pub fn refresh_bloom_skipped_read(&mut self, reader: Name, cell: CellId, digest: ContentId) {
+        if let Some(Some(row)) = self.work.rows.get_mut(&reader) {
+            row.refresh_read(&cell, digest);
+        }
+    }
+
     /// Whether `name` is a made record no plan lists: re-validated only while still needed
     /// (engine.rs invariant 10).
     pub fn made_only(&self, name: Name) -> Result<bool, EngineError> {
