@@ -667,22 +667,12 @@ const fn version_after(path: &str, line: &'static str, prefix: &str) -> Result<&
     slice(path, line, prefix.len(), line.len())
 }
 
-/// Widen a byte in const evaluation, where From is unavailable.
-const fn skip_slot(skip: &mut [usize; 256], byte: u8) -> Option<&mut usize> {
-    let mut index = 0usize.to_le_bytes();
-    let [low, ..] = &mut index;
-    *low = byte;
-    let (_, rest) = skip.split_at_mut(usize::from_le_bytes(index));
-    rest.first_mut()
-}
-
 /// The string value of the top-level `key` of the JSON `text`, written as its writers write it
 /// (one key a line, `indent` spaces before a top-level key: `\n<indent>"key": "`), as its raw
-/// body (escapes kept). Search starts at the end when `from_end`. Reject repeated
-/// keys even when one occurrence has a non-string value.
+/// body (escapes kept). Reject repeated keys even when one occurrence has a non-string value.
 /// Retains the first diagnostic.
 pub const fn try_json_str(
-    path: &str, text: &'static str, indent: usize, key: &str, from_end: bool,
+    path: &str, text: &'static str, indent: usize, key: &str, _from_end: bool,
 ) -> Result<&'static str, PinError> {
     let mut needle = Small::EMPTY;
     if !needle.push(b'\n') {
@@ -701,38 +691,77 @@ pub const fn try_json_str(
     let needle = part(needle.bytes.as_slice(), 0, needle.len);
     let bytes = text.as_bytes();
     let mut found = None;
-    // Sunday search. The byte just beyond the window must align with
-    // its nearest occurrence in the needle, or the whole window can
-    // move past it. Reverse both the needle and the probe for a backward scan.
-    let width = needle.len();
-    let size = bytes.len();
-    let mut skip = [width + 1; 256];
-    let mut i = 0;
-    while i < width {
-        let pos = if from_end { width - 1 - i } else { i };
-        let Some(slot) = skip_slot(&mut skip, at(needle, pos)) else {
-            return Err(PinError::new().s("invalid JSON skip table index"));
-        };
-        *slot = width - i;
-        i += 1;
+    // Scan 16 bytes at a time for line feeds so consteval checks large JSON files in few steps.
+    const LO: u128 = 0x0101_0101_0101_0101_0101_0101_0101_0101;
+    const HI: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
+    const NL: u128 = 0x0a0a_0a0a_0a0a_0a0a_0a0a_0a0a_0a0a_0a0a;
+    let mut offset = 0usize;
+    let mut rest = bytes;
+    while let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, ref tail @ ..] = *rest {
+        let word = u128::from_le_bytes([
+            b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+        ]);
+        let diff = word ^ NL;
+        let mut mask = diff.wrapping_sub(LO) & !diff & HI;
+        while mask != 0 {
+            let lane = match mask.trailing_zeros() >> 3 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4 => 4,
+                5 => 5,
+                6 => 6,
+                7 => 7,
+                8 => 8,
+                9 => 9,
+                10 => 10,
+                11 => 11,
+                12 => 12,
+                13 => 13,
+                14 => 14,
+                _ => 15,
+            };
+            mask &= mask - 1;
+            let q = lane + indent + 1;
+            let quote = match q {
+                0 => b0,
+                1 => b1,
+                2 => b2,
+                3 => b3,
+                4 => b4,
+                5 => b5,
+                6 => b6,
+                7 => b7,
+                8 => b8,
+                9 => b9,
+                10 => b10,
+                11 => b11,
+                12 => b12,
+                13 => b13,
+                14 => b14,
+                15 => b15,
+                _ => at(rest, q),
+            };
+            if quote == b'"' && starts(rest, lane, needle) {
+                if found.is_some() {
+                    return Err(PinError::new().s(path).s(": duplicate top-level key `").s(key).s("`"));
+                }
+                found = Some(offset + lane);
+            }
+        }
+        rest = tail;
+        offset += 16;
     }
-    let mut offset = 0;
-    while offset + width <= size {
-        let k = if from_end { size - width - offset } else { offset };
-        if at(bytes, k) == b'\n' && at(bytes, k + indent + 1) == b'"' && starts(bytes, k, needle) {
+    while let [first, ref tail @ ..] = *rest {
+        if first == b'\n' && at(rest, indent + 1) == b'"' && starts(rest, 0, needle) {
             if found.is_some() {
                 return Err(PinError::new().s(path).s(": duplicate top-level key `").s(key).s("`"));
             }
-            found = Some(k);
+            found = Some(offset);
         }
-        if offset + width == size {
-            break;
-        }
-        let probe = if from_end { k - 1 } else { k + width };
-        let Some(shift) = skip_slot(&mut skip, at(bytes, probe)) else {
-            return Err(PinError::new().s("invalid JSON skip table index"));
-        };
-        offset += *shift;
+        rest = tail;
+        offset += 1;
     }
     let Some(found) = found else { return Err(PinError::new().s(path).s(": no top-level string `").s(key).s("`")) };
     let value = found + needle.len();

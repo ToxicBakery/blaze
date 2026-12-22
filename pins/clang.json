@@ -200,7 +200,51 @@
       "names": ""
     },
     "x86_64-unknown-linux-gnu": {
-      "names": ""
+      "hostname": {
+        "path": "/usr/bin/hostname",
+        "reads": "",
+        "runs": "",
+        "needed_by": "tikv-jemalloc-sys",
+        "runs_out_dir": "no"
+      },
+      "make": {
+        "path": "/usr/bin/make",
+        "reads": "",
+        "runs": "/usr/bin/bash /usr/bin/dash /usr/bin/gnumv /usr/bin/gnurm /usr/bin/gnutrue /usr/lib/cargo/bin/coreutils/echo /usr/lib/cargo/bin/coreutils/install /usr/lib/cargo/bin/coreutils/ln /usr/lib/cargo/bin/coreutils/mkdir /usr/lib/cargo/bin/coreutils/rmdir /usr/lib/cargo/bin/coreutils/touch",
+        "needed_by": "tikv-jemalloc-sys",
+        "runs_out_dir": "no"
+      },
+      "nm": {
+        "shelf": "llvm-nm",
+        "env": "NM",
+        "reads": "",
+        "runs": "",
+        "needed_by": "tikv-jemalloc-sys",
+        "runs_out_dir": "no"
+      },
+      "perl": {
+        "path": "/usr/bin/perl",
+        "reads": "/usr/lib/x86_64-linux-gnu/perl /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/x86_64-linux-gnu/perl5 /usr/share/perl /usr/share/perl5",
+        "runs": "/usr/bin/bash /usr/bin/dash",
+        "needed_by": "sha3-asm",
+        "runs_out_dir": "no"
+      },
+      "sh": {
+        "path": "/usr/bin/dash",
+        "reads": "",
+        "runs": "/usr/bin/bash /usr/bin/diff /usr/bin/gawk /usr/bin/gnucp /usr/bin/gnumv /usr/bin/gnurm /usr/bin/gnutrue /usr/bin/grep /usr/bin/sed /usr/lib/cargo/bin/coreutils/basename /usr/lib/cargo/bin/coreutils/cat /usr/lib/cargo/bin/coreutils/chmod /usr/lib/cargo/bin/coreutils/dirname /usr/lib/cargo/bin/coreutils/expr /usr/lib/cargo/bin/coreutils/install /usr/lib/cargo/bin/coreutils/ln /usr/lib/cargo/bin/coreutils/ls /usr/lib/cargo/bin/coreutils/mkdir /usr/lib/cargo/bin/coreutils/mktemp /usr/lib/cargo/bin/coreutils/rmdir /usr/lib/cargo/bin/coreutils/sort /usr/lib/cargo/bin/coreutils/tr",
+        "needed_by": "tikv-jemalloc-sys",
+        "runs_out_dir": "yes",
+        "interim": "D112 interim: this row's grant (sh may start what the script wrote under OUT_DIR and the script's links use the shelf's bin/ld.lld and bin/lld) holds only until the deterministic sandbox runs build scripts; its records stay local (marked host-tool) and are never offered to a shared cache"
+      },
+      "uname": {
+        "path": "/usr/lib/cargo/bin/coreutils/uname",
+        "reads": "",
+        "runs": "",
+        "needed_by": "tikv-jemalloc-sys",
+        "runs_out_dir": "no"
+      },
+      "names": "hostname make nm perl sh uname"
     }
   }
 }
