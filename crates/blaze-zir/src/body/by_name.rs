@@ -569,14 +569,12 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     }
 
     /// Copies tokens `start..end` (stripping outer delimiters when `strip_delims` is true)
-    /// from an earlier body expansion and seals them with that expansion's key.
+    /// from an earlier sealed body expansion.
     fn expanded_slice(&self, expansion: u32, start: u32, end: u32, strip_delims: bool) -> Result<TokenStream<'a>, Refused<'a>> {
-        let (key, tokens) =
+        let (_, tokens) =
             usize::try_from(expansion).ok().and_then(|i| self.buffers.expansions.get(i)).ok_or(Refused::Failed(Failure::NoExpansion { expansion }))?;
         let range = token_range(tokens, crate::wide(start), crate::wide(end), strip_delims).ok_or(Refused::Failed(Failure::NoDelimiters))?;
-        let mut copy = tokens.copy_in(range, self.alloc).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
-        copy.seal(*key);
-        Ok(copy)
+        tokens.copy_in(range, self.alloc).map_err(|e| Refused::Failed(Failure::Stream(e)))
     }
 
     /// The `macro_rules!` or `macro` of the body a single-name `path` names (the last written
@@ -643,7 +641,9 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                 Ok((stream, site))
             }
             CallInput::Expanded { expansion, start, end } => {
-                let (key, tokens) = usize::try_from(expansion)
+                // Streams in `self.buffers.expansions` are already sealed with their expansion key.
+                // Import `site` from the sealed stream so context compaction never invalidates `site.ctx`.
+                let (_, tokens) = usize::try_from(expansion)
                     .ok()
                     .and_then(|i| self.buffers.expansions.get(i))
                     .ok_or(Refused::Failed(Failure::NoExpansion { expansion }))?;
@@ -651,7 +651,6 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                 let s = range.start - 1;
                 let mut copy = tokens.copy_in(range, self.alloc).map_err(|err| Refused::Failed(Failure::Stream(err)))?;
                 let site = CallSite::before_open(tokens, s, &mut copy, edition).map_err(|err| Refused::Failed(Failure::Stream(err)))?;
-                copy.seal(*key);
                 Ok((copy, site))
             }
         }
@@ -1240,6 +1239,8 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
                 out.key = key;
                 out.words = blaze_expand::body_words(&tokens, hygiene, alloc);
                 out.non_local = non_local;
+                let mut tokens = tokens;
+                tokens.seal(hygiene);
                 with alloc = self.alloc {
                     self.buffers.expansions.reserve(1);
                     self.buffers.expansions.push((hygiene, tokens));

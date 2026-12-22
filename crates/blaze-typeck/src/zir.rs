@@ -3444,7 +3444,7 @@ pub fn parse_pattern_type(input: &str, range: blaze_surface::Range) -> Result<Pa
         let alt = alt.trim();
         let (start, end, inclusive) = match alt.split_once("..") {
             Some((start, rest)) => {
-                let (inclusive, after) = match rest.strip_prefix('=') {
+                let (inclusive, after) = match rest.trim_start().strip_prefix('=') {
                     Some(after) => (true, after),
                     None => (false, rest),
                 };
@@ -3520,11 +3520,61 @@ fn pat_end(text: &str) -> Option<PatEnd<'_>> {
     if digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return int_literal(digits).map(|(magnitude, _)| PatEnd::Int { neg, magnitude });
     }
-    let path_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '$';
-    if !neg && !digits.is_empty() && digits.chars().all(path_char) {
-        return Some(PatEnd::Path(digits));
+    let ident_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    if !neg && !digits.is_empty() {
+        let mut parts = digits.split("::");
+        let first = parts.next().map_or("", str::trim);
+        let has_colons = digits.contains("::");
+        let first_ok = (first.is_empty() && has_colons)
+            || (!first.is_empty() && first.chars().all(ident_char));
+        let rest_ok = parts.all(|seg| {
+            let seg = seg.trim();
+            !seg.is_empty() && seg.chars().all(ident_char)
+        });
+        if first_ok && rest_ok {
+            return Some(PatEnd::Path(digits));
+        }
     }
     None
+}
+
+fn prim_pattern_const(path: &str, pointer_bits: u32) -> Option<u128> {
+    let mut parts = path.split("::").map(str::trim);
+    let ty = parts.next()?;
+    let assoc = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (bits, signed) = match ty {
+        "u8" => (8u32, false),
+        "u16" => (16, false),
+        "u32" => (32, false),
+        "u64" => (64, false),
+        "u128" => (128, false),
+        "usize" => (pointer_bits, false),
+        "i8" => (8, true),
+        "i16" => (16, true),
+        "i32" => (32, true),
+        "i64" => (64, true),
+        "i128" => (128, true),
+        "isize" => (pointer_bits, true),
+        "char" => {
+            return match assoc {
+                "MIN" => Some(0),
+                "MAX" => Some(0x10_FFFF),
+                _ => None,
+            };
+        }
+        _ => return None,
+    };
+    let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let sign = 1u128.checked_shl(bits - 1)?;
+    match assoc {
+        "BITS" => Some(u128::from(bits)),
+        "MIN" => Some(if signed { sign } else { 0 }),
+        "MAX" => Some(if signed { sign - 1 } else { mask }),
+        _ => None,
+    }
 }
 
 /// Consume the digits and closing brace following a Unicode escape opener.
@@ -3660,7 +3710,10 @@ pub fn pattern_type(
             PatEnd::Char(c) if char_base && char::from_u32(c).is_some() => u128::from(c),
             PatEnd::Char(_) => return Err(refuse("an invalid character bound for this pattern type")),
             PatEnd::Path(p) => {
-                let raw = eval(p)?;
+                let raw = match prim_pattern_const(p, pointer_bits) {
+                    Some(v) => v,
+                    None => eval(p)?,
+                };
                 // Constant evaluators may return a sign-extended negative value.
                 let extended = signed && (raw & min) != 0 && (raw | mask) == u128::MAX;
                 if raw > mask && !extended {

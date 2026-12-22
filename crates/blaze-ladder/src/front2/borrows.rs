@@ -1767,8 +1767,13 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     // point per group, before the rows below take each answer. Each ADT it read is a row of
     // the body's read list (rule 21).
     let adt_facts = if plant == FactsPlant::NoVariances { None } else { Some(adt_facts_of(r, &roots)) };
+    // Gather rows for roots and transitive field ADTs from adt_facts so param_outlives
+    // does not hit UnknownAdt on fields of body or signature ADTs.
+    let mut all_adts = Covariant::new(Vec::with_capacity(roots.len()), alloc);
+    all_adts.extend_from_slice(&roots);
     if let Some(t) = &adt_facts {
         for (k, input) in t.reads() {
+            all_adts.push(k);
             g.reads.push(Read {
                 fact: super::reads::Fact { kind: super::reads::FactKind::BorrowAdt, key: k, detail: super::adt_facts::ADT_FACTS_DETAIL },
                 answer: Some(input),
@@ -1784,7 +1789,9 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
             });
         }
     }
-    gather_adt_rows(r, ctx, &adts, adt_facts.as_ref(), &mut g);
+    all_adts.sort_unstable();
+    dedup_sorted(&mut all_adts);
+    gather_adt_rows(r, ctx, &all_adts, adt_facts.as_ref(), &mut g);
     gather_inst_drop_and_copy(r, ctx, adt_facts.as_ref(), owner_copy_adts.as_slice(), &mut g);
     ensure_deref_selected_impls(r, &mut g, &mut work.selected);
     // From here the records are only read. Each head's regions (D148) are its head record's,
@@ -1795,7 +1802,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     {
         let regions = r.store.regions.reader(alloc);
         gather_head_reads_and_shapes(r, ctx, &param_outlives, &work, &regions, &mut g);
-        gather_trait_and_alias_counts(r, ctx, &work, &roots, &regions, &mut g);
+        gather_trait_and_alias_counts(r, ctx, &work, &all_adts, &regions, &mut g);
     }
     resolve_rpitit_alias_counts(r, &mut g);
     g.items = work.items;

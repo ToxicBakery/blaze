@@ -307,6 +307,13 @@ pub trait NamesSource<'n>: Copy {
         false
     }
 
+    /// Whether `krate` is a pinned toolchain shelf crate rather than a workspace or registry crate.
+    /// Used by `export_shim::definition_in` so a workspace crate shadows a single pinned toolchain
+    /// crate of the same name when both are linked into one program.
+    fn is_toolchain_crate(self, _krate: usize) -> bool {
+        false
+    }
+
     /// Question 16: whether the crate may write incoherent impls (its root text names
     /// `rustc_attrs` or `rustc_coherence_is_core`).
     fn may_write_incoherent(self, krate: usize) -> Option<bool>;
@@ -1653,6 +1660,8 @@ pub struct Records<'n> {
     /// The crates that may write incoherent impls and the fact's digest
     /// ([`Records::name_lang_crates`]); `None` until the lang crates are named.
     incoherent: Cell<Option<(&'n [usize], blaze_id::ContentId)>>,
+    /// Per-crate flag indicating whether the crate comes from the pinned toolchain shelf.
+    toolchain_crates: Cell<Option<&'n [bool]>>,
     /// Pre-built impl tables (front2 buckets/records.rs, `TableSet::paged`) attached directly to
     /// these records so `LazyProgram` reads `check`'s `ImplBucket` tables in place instead of
     /// scanning crate `ItemsRecord` buckets.
@@ -1982,6 +1991,7 @@ impl<'n> Records<'n> {
             no_impls: Cell::new(None),
             no_bucket_impl: Cell::new(None),
             incoherent: Cell::new(None),
+            toolchain_crates: Cell::new(None),
             impl_tables: Cell::new(None),
             solver_snapshot: Cell::new(None),
             stale_scratch: Cell::new(false),
@@ -2352,6 +2362,11 @@ impl<'n> Records<'n> {
     /// outside the library) is not asked, so its incoherent impls are no candidates. The
     /// crate-graph row should carry the flag (asked of the driver's lane); until it does the
     /// fact is exactly "of the lang crates named, which carry the mark".
+    /// Marks which crates in these records come from the pinned toolchain shelf.
+    pub fn name_toolchain_crates(&'n self, flags: &'n [bool]) {
+        self.toolchain_crates.set(Some(flags));
+    }
+
     pub fn name_lang_crates(&'n self, lang_crates: &[usize]) {
         if self.incoherent.get().is_some() {
             return;
@@ -2690,6 +2705,10 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
             Some(_) | None => return false,
         };
         matches!(self.read(krate, record.lang(lang)), Some(Some(_)))
+    }
+
+    fn is_toolchain_crate(self, krate: usize) -> bool {
+        self.toolchain_crates.get().and_then(|flags| flags.get(krate).copied()).unwrap_or(false)
     }
 
     fn may_write_incoherent(self, krate: usize) -> Option<bool> {

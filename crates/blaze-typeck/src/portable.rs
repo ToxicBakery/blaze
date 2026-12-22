@@ -2133,13 +2133,15 @@ impl<'a> PortableTys<'a> {
         // Neither column may expose its pending tail to that reader.
         let record_schemas = Committed { column: record_schemas, committed: Cell::new(0) };
         let record_names = Committed { column: record_names, committed: Cell::new(0) };
-        let cols = Box::try_new_in(
-            StableCols {
-                nodes, lists, record_schemas, record_names, record_defaults,
-                overlays: Cell::new(0), index: RefCell::new(OwnIndex::new_in(alloc)),
-            },
-            alloc,
-        ).map_err(|refused| table_alloc(refused.why))?;
+        let cols: Box<StableCols<'a>, Alloc<'a>> =
+            blaze_own::Box::<StableCols<'a>, Alloc<'a>>::try_new_in(
+                StableCols {
+                    nodes, lists, record_schemas, record_names, record_defaults,
+                    overlays: Cell::new(0), index: RefCell::new(OwnIndex::new_in(alloc)),
+                },
+                alloc,
+            ).map_err(|refused| table_alloc(refused.why))?;
+        let cols: Box<dyn StableOwn + 'a, Alloc<'a>> = cols;
         Ok(PortableTys {
             base: None, lease: None, alloc, own: Own::Stable(cols),
             body: BodyMetadata::new_in(alloc),

@@ -419,15 +419,20 @@ fn parse_link_lib<'a>(package: &'a str, line: &'a str) -> Result<Request<'a>, Na
     Ok(request)
 }
 
-/// The crate's archive search directories, relative to its OUT_DIR, in print order; every
-/// search path of any kind must be under OUT_DIR.
+/// The crate's archive search directories, relative to its OUT_DIR, in print order.
+/// Accept normalized paths under OUT_DIR or the pinned `/toolchain/clang` root.
 fn search_dirs<'a>(package: &'a str, outputs: &OutputsRef<'a>, dirs: &mut Vec<&'a str>) -> Result<(), NativeError<'a>>
 using alloc: Alloc<'_> {
     let out_dir = outputs.out_dir();
     for (kind, path) in outputs.link_search() {
         let outside = NativeError::SearchOutsideOutDir { package, path };
-        if path.split('/').any(|part| part == "..") {
+        if path.split('/').any(|part| part == "..") || path.contains('\\') {
             return Err(outside);
+        }
+        if path == "/toolchain/clang" || path.starts_with("/toolchain/clang/") {
+            // The script sandbox rewrites the pinned clang shelf to `/toolchain/clang`.
+            // Keep this virtual root outside OUT_DIR archive lookup.
+            continue;
         }
         let relative = if path == out_dir {
             ""
@@ -889,6 +894,10 @@ mod tests {
             ("/usr/lib", "cargo:rustc-link-search=native=/usr/lib\ncargo:rustc-link-lib=static=z\n", true),
             ("/outside", "cargo:rustc-link-search=native=/outside\ncargo:rustc-link-lib=static=z\n", true),
             ("/out/../etc", "cargo:rustc-link-search=native=/out/../etc\ncargo:rustc-link-lib=static=z\n", true),
+            ("/toolchain/clang/../etc", "cargo:rustc-link-search=native=/toolchain/clang/../etc\ncargo:rustc-link-lib=static=z\n", true),
+            ("/toolchain/clang-other/lib", "cargo:rustc-link-search=native=/toolchain/clang-other/lib\ncargo:rustc-link-lib=static=z\n", true),
+            ("/toolchain/clang", "cargo:rustc-link-search=native=/toolchain/clang\ncargo:rustc-link-search=native=/out/lib\ncargo:rustc-link-lib=static=z\n", false),
+            ("/toolchain/clang/lib", "cargo:rustc-link-search=native=/toolchain/clang/lib\ncargo:rustc-link-search=native=/out/lib\ncargo:rustc-link-lib=static=z\n", false),
             ("/out/lib", "cargo:rustc-link-search=native=/out/lib\ncargo:rustc-link-lib=static=z\n", false),
         ];
         for (path, printed, refused) in cases {

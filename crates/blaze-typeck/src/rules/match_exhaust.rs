@@ -558,6 +558,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         rank
     }
 
+    fn match_ptr_bits(&self) -> u8 {
+        match self.target_ptr_bits {
+            Some(blaze_air::checked_arith::TargetPtrBits::Bits32) => 32,
+            Some(blaze_air::checked_arith::TargetPtrBits::Bits64) => 64,
+            None => 0,
+        }
+    }
+
     /// Track distinct ranks across rows, including repeated literals and overlapping ranges.
     fn scalar_may_cover(&mut self, id: PatId, pat: Pat, view: TyView, coverage: &mut ScalarCoverage<'a>) -> Result<bool, Stop> {
         if matches!(view, TyView::Bool) {
@@ -570,10 +578,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             return Ok(coverage.bool_mask == 3);
         }
+        let ptr_bits = self.match_ptr_bits();
         let domain = if let TyView::Int(i) = view {
-            Domain::integer(i.bit_width(0), true)
+            Domain::integer(i.bit_width(ptr_bits), true)
         } else if let TyView::Uint(u) = view {
-            Domain::integer(u.bit_width(0), false)
+            Domain::integer(u.bit_width(ptr_bits), false)
         } else if matches!(view, TyView::Char) {
             Some(Domain::CHAR)
         } else {
@@ -1466,9 +1475,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // An unconstrained column has the same continuation for every
         // constructor. Splitting here doubles work per ignored boolean and
         // can exhaust the entire budget before reaching the tested suffix.
+        // Dropping a leading wildcard column is horizontal sibling progress,
+        // not pattern nesting depth (still bounded by MAX_STEPS).
         if norm.iter().all(|r| r.first() == Some(&Cell::Wild)) {
             if !self.is_uninhabited(ty0, &mut scratch.inhabitation)? {
-                self.push_wildcards_only_col0(norm, rest_tys, depth, witness, scratch)?;
+                self.push_tails_at_depth(norm.iter(), rest_tys, depth, witness, scratch)?;
             }
             return Ok(());
         }
@@ -1640,12 +1651,32 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
 
             TyView::Int(ity) => {
-                let domain = Domain::integer(ity.bit_width(0), true);
-                self.push_open_domain_col0(norm, domain, rest_tys, depth, witness, scratch, remaining_steps)?;
+                let width = ity.bit_width(self.match_ptr_bits());
+                if width == 0 {
+                    for bits in [32u8, 64u8] {
+                        self.push_open_domain_col0(
+                            norm, Domain::integer(bits, true), rest_tys, depth, witness, scratch, remaining_steps,
+                        )?;
+                    }
+                } else {
+                    self.push_open_domain_col0(
+                        norm, Domain::integer(width, true), rest_tys, depth, witness, scratch, remaining_steps,
+                    )?;
+                }
             }
             TyView::Uint(uty) => {
-                let domain = Domain::integer(uty.bit_width(0), false);
-                self.push_open_domain_col0(norm, domain, rest_tys, depth, witness, scratch, remaining_steps)?;
+                let width = uty.bit_width(self.match_ptr_bits());
+                if width == 0 {
+                    for bits in [32u8, 64u8] {
+                        self.push_open_domain_col0(
+                            norm, Domain::integer(bits, false), rest_tys, depth, witness, scratch, remaining_steps,
+                        )?;
+                    }
+                } else {
+                    self.push_open_domain_col0(
+                        norm, Domain::integer(width, false), rest_tys, depth, witness, scratch, remaining_steps,
+                    )?;
+                }
             }
             TyView::Char => {
                 self.push_open_domain_col0(norm, Some(Domain::CHAR), rest_tys, depth, witness, scratch, remaining_steps)?;
@@ -2011,11 +2042,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(&Def::Const(key)) = scratch.defs.get(&p) else {
             return Ok(None);
         };
-        // const_value is keyed by item alone. It cannot evaluate a generic instance.
+        // const_bits is keyed by item alone. It cannot evaluate a generic instance.
         if scratch.generic_consts.contains(&p) {
             return Ok(None);
         }
-        Ok(self.reads.const_value(key)?.and_then(|bits| domain.rank(u128::from(bits))))
+        Ok(self.reads.const_bits(key)?.and_then(|bits| domain.rank(bits)))
     }
 
     fn push_open_domain_col0(
@@ -2106,6 +2137,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     where
         'a: 'r,
     {
+        self.push_tails_at_depth(rows, rest_tys, depth + 1, witness, scratch)
+    }
+
+    fn push_tails_at_depth<'r>(
+        &self,
+        rows: impl Iterator<Item = &'r Row<'a>>,
+        rest_tys: &[Ty],
+        next_depth: usize,
+        witness: Option<Ty>,
+        scratch: &mut MatrixScratch<'a>,
+    ) -> Result<(), Stop>
+    where
+        'a: 'r,
+    {
         let mut sub = scratch.matrix(self.alloc);
         for row in rows {
             let mut nr = scratch.row(rest_tys.len(), self.alloc)?;
@@ -2114,7 +2159,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let mut next_tys = scratch.types(rest_tys.len(), self.alloc)?;
         next_tys.try_extend_from_slice(rest_tys).map_err(table_alloc)?;
-        scratch.work.try_push((sub, next_tys, depth + 1, witness)).map_err(|r| table_alloc(r.why))?;
+        scratch.work.try_push((sub, next_tys, next_depth, witness)).map_err(|r| table_alloc(r.why))?;
         Ok(())
     }
 

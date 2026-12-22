@@ -21,8 +21,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for diag in self.diags.iter() {
             errors.try_replace(diag.at).map_err(|r| table_alloc(r.why))?;
         }
-        let mut variants = None;
-        let mut pending = Vec::new_in(self.alloc);
+        let mut variants: Option<Set<PatId, FixedState, Alloc<'a>>> = None;
+        let mut pending: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
         'matches: for (ix, &expr) in body.exprs.iter().enumerate() {
             let Expr::Match { scrutinee, arms } = expr else { continue };
             let match_expr = ExprId(crate::table_index(ix)?);

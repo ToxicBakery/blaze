@@ -45,7 +45,7 @@ use blaze_own::blaze_int::idx;
 use blaze_hash::cap::Map;
 use crate::zir::Guarded;
 
-use crate::body::Expr;
+use crate::body::{Expr, Lit, UnOp};
 use crate::columns::AdjustKind;
 use crate::diag::At;
 use crate::error::{CheckError, Limit, Stop, table_alloc};
@@ -572,12 +572,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     with alloc = self.alloc { work.try_extend_from_slice(children) }.map_err(table_alloc)?;
                 }
+                Expr::Unary { op, operand } => {
+                    let Some(&ty) = self.expr_ty.get(x.ix()) else {
+                        return Ok(false);
+                    };
+                    let t = self.ty.resolve(ty)?;
+                    let ok = match op {
+                        UnOp::Not => matches!(self.view(t), TyView::Bool | TyView::Int(_) | TyView::Uint(_)),
+                        UnOp::Neg => {
+                            matches!(self.view(t), TyView::Float(_))
+                                || (matches!(self.view(t), TyView::Int(_))
+                                    && matches!(self.body.expr(self.unparen(operand)?)?, Expr::Lit(Lit::Int(_))))
+                        }
+                        UnOp::Deref => false,
+                    };
+                    if !ok {
+                        return Ok(false);
+                    }
+                    with alloc = self.alloc { work.try_push(operand) }.map_err(|r| table_alloc(r.why))?;
+                }
                 Expr::Ref { mutbl: Mutbl::Mut, .. } | Expr::Closure { is_async: true, .. }
                 | Expr::Record { base: crate::body::StructBase::Expr(_) | crate::body::StructBase::Defaults, .. }
                 | Expr::Struct { base: crate::body::StructBase::Expr(_) | crate::body::StructBase::Defaults, .. }
                 | Expr::Missing | Expr::Local(..) | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. }
                 | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. }
-                | Expr::Return { .. } | Expr::Become { .. } | Expr::MethodCall { .. } | Expr::Unary { .. }
+                | Expr::Return { .. } | Expr::Become { .. } | Expr::MethodCall { .. }
                 | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Cast { .. }
                 | Expr::Index { .. } | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..)
                 | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::RawRef { .. } | Expr::OutRef { .. }

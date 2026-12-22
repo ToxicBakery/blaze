@@ -333,7 +333,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut t = self.ty.shallow_resolve(t);
         for _ in 0..Self::TAIL_DEPTH {
             let view = self.ty.view(t);
-            let next = if let TyView::Tuple(l) | TyView::Record(_, l) = view {
+            let next = if let TyView::Alias { trait_, name, args } = view {
+                match self.ty.normalize(trait_, args, name, &mut self.reads)? {
+                    Some(crate::ty::Normalized::Certain(norm) | crate::ty::Normalized::Ambiguous(norm)) => {
+                        let norm = self.ty.shallow_resolve(norm);
+                        if norm == t {
+                            return Ok(t);
+                        }
+                        norm
+                    }
+                    None => return Ok(t),
+                }
+            } else if let TyView::Tuple(l) | TyView::Record(_, l) = view {
                 match self.ty.list_len(l) {
                     0 => return Ok(t),
                     n => self.ty.list_get(l, n - 1),
@@ -345,7 +356,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 let Some(v) = adt.variants.first() else { return Ok(t) };
                 let Some(last) = adt.checked_fields(v)?.last().copied() else { return Ok(t) };
-                self.lower(adt.types, last.ty, crate::machine::Lower::Args(args), crate::ty::Cause::Body)?
+                self.lower(adt.types, last.ty, crate::machine::Lower::NormalizedArgs(args), crate::ty::Cause::Body)?
             } else {
                 return Ok(t);
             };

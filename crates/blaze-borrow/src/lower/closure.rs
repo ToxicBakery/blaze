@@ -2070,7 +2070,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         false
     }
 
-    fn enclosing_use(&self, mut top: ExprId) -> Option<(ExprId, ExprId, Expr)> {
+    pub(super) fn enclosing_use(&self, mut top: ExprId) -> Option<(ExprId, ExprId, Expr)> {
         for _ in 0..=self.body.exprs.len() {
             let parent = self.direct_expr_parent(top)?;
             let &expr = self.body.exprs.get(parent.ix())?;

@@ -1600,6 +1600,10 @@ pub trait World {
         Ok(None)
     }
     fn const_value(&self, seal: Seal, item: ItemKey) -> Fetch<Option<u64>>;
+    /// Return the full 128-bit scalar representation of a constant item without u64 truncation.
+    fn const_bits(&self, seal: Seal, item: ItemKey) -> Fetch<Option<u128>> {
+        self.const_value(seal, item).map(|v| v.map(u128::from))
+    }
     fn opaque_hidden(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>>;
     /// The facts of closure `ordinal` of `owner`'s body (`Question::Closure`): `Missing` while
     /// the owner's body is not checked; `None` when its record has no such closure.
@@ -3322,6 +3326,12 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     pub fn const_value(&mut self, item: ItemKey) -> Result<Option<u64>, Stop> {
         let asked_at = self.ask(Question::Const(item));
                 let got = self.world.const_value(Self::seal(), item);
+        self.record(Question::Const(item), got, asked_at)
+    }
+
+    pub fn const_bits(&mut self, item: ItemKey) -> Result<Option<u128>, Stop> {
+        let asked_at = self.ask(Question::Const(item));
+        let got = self.world.const_bits(Self::seal(), item);
         self.record(Question::Const(item), got, asked_at)
     }
 

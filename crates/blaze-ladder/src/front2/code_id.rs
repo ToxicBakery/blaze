@@ -209,7 +209,22 @@ fn source_digest<'a, 'n: 'a, S: super::source::NamesSource<'n>>(
         let key = *key;
         use blaze_scope::task::MacroBody;
         match definition.body {
-            MacroBody::Rules(body) | MacroBody::Macro2 { body, .. } => {
+            MacroBody::Rules(body) => {
+                if !definition.body.accepts_fn_like(edition, alloc) {
+                    continue;
+                }
+                let lexed = parser::LexedStr::new(syntax, body);
+                if lexed.errors().next().is_some() {
+                    return Err(At("code_id_of lexical error in macro template", key));
+                }
+                let tracked = if definition.export {
+                    deferred.template(definition.name, tokens(&lexed))
+                } else {
+                    deferred.private_template(definition.name, tokens(&lexed))
+                };
+                tracked.ok_or(At("code_id_of cannot track macro template", key))?;
+            }
+            MacroBody::Macro2 { body, .. } => {
                 if !definition.body.accepts_fn_like(edition, alloc) {
                     continue;
                 }
@@ -272,6 +287,7 @@ fn source_digest<'a, 'n: 'a, S: super::source::NamesSource<'n>>(
             rows.0.try_push((key.0, digest.finish())).map_err(|_| Allocation("code_id_of cannot allocate host read", Some(key)))?;
         }
     }
+    deferred.seal_crate().ok_or(Unit("code_id_of could not close crate-local macros' deferred reads"))?;
     inputs.expansions(rows.0.as_mut_slice(), alloc)
         .ok_or(Unit("code_id_of invalid body read digests or insufficient scratch"))?;
     let digest = inputs.finish().ok_or(Unit("code_id_of empty unit or zero input digest"))?;

@@ -233,7 +233,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         };
         let (ea, eb) = (a.declared_effects(), b.declared_effects());
         let joined = joined_effects(ea, eb);
-        let target = if ea == eb || ea == Some(joined) {
+        let target = if ea == eb || ea.unwrap_or(EffectSet::HOST_ALL) == joined {
             ptr
         } else {
             self.ty.with_fn_effects(ptr, joined)?

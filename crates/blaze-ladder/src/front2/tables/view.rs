@@ -339,6 +339,10 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.library_macros(krate)
     }
 
+    fn is_toolchain_crate(self, krate: usize) -> bool {
+        self.records.is_toolchain_crate(krate)
+    }
+
     /// Reads every crate's name: every crate's root cell.
     fn sysroot_std(self) -> Option<Option<usize>> {
         for krate in 0..self.records.crate_count() {

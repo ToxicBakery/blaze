@@ -2886,6 +2886,152 @@ fn project_effect_operands<'a>(
     Ok(callbacks)
 }
 
+fn push_effect_ty_adts(
+    tys: blaze_typeck::PTys<'_>,
+    ty: PTy,
+    ty_work: &mut Covariant<'_, Vec<PTy>>,
+    adt_work: &mut Covariant<'_, Vec<Ck>>,
+    adt_visited: &mut Covariant<'_, blaze_hash::cap::Set<Ck>>,
+    alloc: Alloc<'_>,
+) {
+    match tys.node(ty) {
+        Ok(PNode::Adt(k, args)) => {
+            let inserted = with alloc = alloc { adt_visited.insert(k) };
+            if inserted {
+                with alloc = alloc { adt_work.push(k); }
+            }
+            if let Ok(list) = tys.list(args) {
+                with alloc = alloc { ty_work.extend_from_slice(list); }
+            }
+        }
+        Ok(PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) | PNode::Array(inner, _) | PNode::Pat(inner, _)) => {
+            with alloc = alloc { ty_work.push(inner); }
+        }
+        Ok(PNode::Future(_, out, interior)) => {
+            with alloc = alloc { ty_work.push(out); ty_work.push(interior); }
+        }
+        Ok(PNode::ExProj { args, term, .. }) => {
+            with alloc = alloc { ty_work.push(term); }
+            if let Ok(items) = tys.list(args) {
+                with alloc = alloc { ty_work.extend_from_slice(items); }
+            }
+        }
+        Ok(
+            PNode::Tuple(list)
+            | PNode::Record(_, list)
+            | PNode::Union(list)
+            | PNode::FnPtr(list, _)
+            | PNode::FnDef(_, list)
+            | PNode::Opaque(_, list)
+            | PNode::Dynamic(list)
+            | PNode::ExTrait(_, list)
+            | PNode::Closure { args: list, .. }
+            | PNode::Coroutine { args: list, .. }
+            | PNode::Alias { args: list, .. },
+        ) => {
+            if let Ok(items) = tys.list(list) {
+                with alloc = alloc { ty_work.extend_from_slice(items); }
+            }
+        }
+        Ok(PNode::ConstValue { ty: cty, .. }) => {
+            with alloc = alloc { ty_work.push(cty); }
+        }
+        Ok(
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Param(_)
+            | PNode::ConstParam(_)
+            | PNode::Infer
+            | PNode::Error
+            | PNode::ExAuto(_)
+            | PNode::Foreign(_),
+        )
+        | Err(_) => {}
+    }
+}
+
+fn ensure_effect_adts<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    body: &Body<'n>,
+    done: &blaze_typeck::Checked<'_>,
+    alloc: Alloc<'_>,
+) {
+    // Preload all ADTs in done.types, callee signatures, and transitive ADT fields before
+    // EffectLowerFacts borrows Records.
+    let mut work = Covariant::new(Vec::new(), alloc);
+    let mut visited = Covariant::new(blaze_hash::cap::Set::new(), alloc);
+    let mut fn_keys = Covariant::new(Vec::new(), alloc);
+    with alloc = alloc { fn_keys.push(body.owner); }
+    for &callee in done.callees.column::<1>() {
+        with alloc = alloc { fn_keys.push(callee); }
+    }
+    for &node in done.types.view().nodes() {
+        if let PNode::Adt(k, _) = node {
+            let inserted = with alloc = alloc { visited.insert(k) };
+            if inserted {
+                with alloc = alloc { work.push(k); }
+            }
+        } else if let PNode::FnDef(callee, _) = node {
+            with alloc = alloc { fn_keys.push(callee); }
+        }
+    }
+    let mut head_work = Covariant::new(Vec::new(), alloc);
+    let mut seen_fns = Covariant::new(blaze_hash::cap::Set::new(), alloc);
+    for &fn_key in fn_keys.iter() {
+        let inserted = with alloc = alloc { seen_fns.insert(fn_key) };
+        if !inserted {
+            continue;
+        }
+        let Some(head) = r.store.fns.get(&fn_key) else { continue };
+        with alloc = alloc { head_work.extend_from_slice(&head.inputs); }
+        with alloc = alloc { head_work.push(r.store.fn_output(fn_key).unwrap_or(head.output)); }
+    }
+    let store_tys = r.store.tys.view();
+    let mut head_seen = Covariant::new(blaze_hash::cap::Set::new(), alloc);
+    let mut head_steps = 0usize;
+    while let Some(ty) = head_work.pop() {
+        head_steps += 1;
+        let inserted = with alloc = alloc { head_seen.insert(ty) };
+        if head_steps > 16_384 || !inserted {
+            continue;
+        }
+        push_effect_ty_adts(store_tys, ty, &mut head_work, &mut work, &mut visited, alloc);
+    }
+    let mut loaded = 0usize;
+    while let Some(k) = work.pop() {
+        loaded += 1;
+        if loaded > 4096 {
+            break;
+        }
+        if !r.store.adts.contains_key(&k) {
+            if let Some(lib) = r.keys.library_in(r.names, k) {
+                let _ = r.store.ensure(r.names, r.keys, Want::Adt(lib));
+            }
+        }
+        let Some(row) = r.store.adts.get(&k) else { continue };
+        let mut field_tys = Covariant::new(Vec::new(), alloc);
+        for field in row.fields.as_slice() {
+            with alloc = alloc { field_tys.push(field.ty); }
+        }
+        let store_tys = r.store.tys.view();
+        let mut seen_t = Covariant::new(blaze_hash::cap::Set::new(), alloc);
+        let mut field_steps = 0usize;
+        while let Some(ty) = field_tys.pop() {
+            field_steps += 1;
+            let inserted = with alloc = alloc { seen_t.insert(ty) };
+            if field_steps > 1024 || !inserted {
+                continue;
+            }
+            push_effect_ty_adts(store_tys, ty, &mut field_tys, &mut work, &mut visited, alloc);
+        }
+    }
+}
+
 fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'n>,
@@ -2909,6 +3055,7 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     ];
     let drop = ensure_lang_trait_fn(r, "drop", "drop");
     let _drop_with = ensure_lang_trait_fn(r, "blaze_drop_with", "drop_with");
+    ensure_effect_adts(r, body, done, alloc);
 
     let mut slot = r.store.round_scratch.take();
     let result = with_round_scratch(&mut slot, |scratch| {

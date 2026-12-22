@@ -930,7 +930,7 @@ impl<'a> UnionTy<'a> {
         alloc: A,
     ) -> Result<Vec<u16, A>, UnionError> {
         let mut map = Vec::try_with_capacity_in(self.len(), alloc)?;
-        self.remap(target, |tag| map.try_push(tag).map_err(UnionError::from))?;
+        self.remap(target, |tag| map.try_push(tag).map_err(|e| UnionError::AllocationRefused(e.why)))?;
         Ok(map)
     }
 
@@ -1343,6 +1343,15 @@ pub fn plan_try_widen<A: Allocator>(
     dst_union: &UnionTy<'_>,
     alloc: A,
 ) -> Result<TryWidenPlan<A>, UnionError> {
+    plan_try_widen_in(cx, src_err, dst_union, alloc)
+}
+
+fn plan_try_widen_in<'tcx, A: Allocator>(
+    cx: &mut TyCx<'tcx>,
+    src_err: Ty,
+    dst_union: &UnionTy<'_>,
+    alloc: A,
+) -> Result<TryWidenPlan<A>, UnionError> {
     if src_err == Ty::NEVER {
         return Ok(TryWidenPlan::Identity);
     }
@@ -1371,17 +1380,18 @@ pub fn plan_try_widen<A: Allocator>(
     // Both reference keys already have regions erased. Their referents' member sets
     // can diagnose a strict subset, but cannot authorize a widening.
     if let TyKind::Ref(_, src, mutability) = cx.tys.ty_kind(key) {
-        let referent_keys = |cx: &mut TyCx<'_>, ty| {
-            let mut keys = crate::GuardedVec::new_in(scratch);
-            visit_union_members(cx, &[ty], DuplicatePolicy::CollapseIdentical, scratch, |_, key| {
-                keys.try_push(key)?;
-                Ok(())
-            })?;
-            keys.sort_unstable();
-            keys.dedup_by(|a, b| *a == *b);
-            Ok::<_, UnionError>(keys)
-        };
-        let mut source = None;
+        let referent_keys =
+            |cx: &mut TyCx<'tcx>, ty: Ty| -> Result<crate::GuardedVec<'tcx, Ty>, UnionError> {
+                let mut keys: crate::GuardedVec<'tcx, Ty> = crate::GuardedVec::new_in(scratch);
+                visit_union_members(cx, &[ty], DuplicatePolicy::CollapseIdentical, scratch, |_, key| {
+                    keys.try_push(key)?;
+                    Ok(())
+                })?;
+                keys.sort_unstable();
+                keys.dedup_by(|a, b| *a == *b);
+                Ok(keys)
+            };
+        let mut source: Option<crate::GuardedVec<'tcx, Ty>> = None;
         for member in dst_union.members.iter() {
             let TyKind::Ref(_, dst, dst_mutability) = cx.tys.ty_kind(member.key) else {
                 continue;

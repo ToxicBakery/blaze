@@ -56,7 +56,7 @@ fn subset(required: EffectRowSet, allowed: EffectRowSet) -> Result<(), EffectRow
 
 /// An unbound variable requires the same variable or a base covering every effect.
 pub fn check_effect_subset(required: EffectRow, allowed: EffectRow) -> Result<(), EffectRowViolation> {
-    subset(required.into(), allowed.into())
+    subset(EffectRowSet::from_row(required), EffectRowSet::from_row(allowed))
 }
 
 /// The least binding for callbacks sharing the given tail. No callback leaves the tail free,
@@ -71,7 +71,7 @@ pub fn unify_callback_row_vars(
     }
     let mut binding = EffectRowSet::PURE;
     for &row in callback_arg_rows {
-        binding = binding.union(row.into())?;
+        binding = binding.union(EffectRowSet::from_row(row))?;
     }
     Ok(Some((var, binding)))
 }
@@ -84,9 +84,9 @@ pub fn instantiate_effect_row(
     if let (EffectRow::Poly { base, var }, Some((key, binding))) = (callee_row, subst)
         && var == key
     {
-        return binding.union(base.into());
+        return binding.union(EffectRowSet::concrete(base));
     }
-    Ok(callee_row.into())
+    Ok(EffectRowSet::from_row(callee_row))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -730,18 +730,18 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                             } else {
                                 EffectRow::concrete(EffectSet::HOST_ALL)
                             };
-                            bind(row.into())?;
+                            bind(EffectRowSet::from_row(row))?;
                         }
                     }
                 }
                 let mut row = if subst.is_none() && site.callee != self.body.owner {
-                    fresh.freshen_callee_row(callee, allowed)?.into()
+                    EffectRowSet::from_row(fresh.freshen_callee_row(callee, allowed)?)
                 } else {
                     instantiate_effect_row(callee, subst).map_err(row_limit)?
                 };
                 let arithmetic = self.is_trapping_integer_call(site)?;
                 if arithmetic {
-                    row = row.union(EffectSet::PANIC.into()).map_err(row_limit)?;
+                    row = row.union(EffectRowSet::concrete(EffectSet::PANIC)).map_err(row_limit)?;
                 }
                 (site.call, site.enclosing_closure, row, arithmetic)
             } else {
@@ -753,7 +753,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     if let Some((_, row)) = self.local_callable(expr, &locals)? {
                         Some(row)
                     } else if let TyView::FnDef(item, _) = self.view(ty) {
-                        Some(self.invocation_row(item, &mut fresh, allowed, EffectRow::PURE)?.into())
+                        Some(EffectRowSet::from_row(self.invocation_row(item, &mut fresh, allowed, EffectRow::PURE)?))
                     } else {
                         self.indirect_row(ty, count, i, &mut nodes, &mut edges)?.map(EffectRowSet::from_row)
                     }
@@ -763,7 +763,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 let row = if let Some(row) = inferred {
                     row
                 } else if let Some(item) = method {
-                    self.invocation_row(item, &mut fresh, allowed, EffectRow::concrete(EffectSet::HOST_ALL))?.into()
+                    EffectRowSet::from_row(
+                        self.invocation_row(item, &mut fresh, allowed, EffectRow::concrete(EffectSet::HOST_ALL))?,
+                    )
                 } else {
                     EffectRowSet::concrete(EffectSet::HOST_ALL)
                 };
@@ -801,11 +803,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 (CallableCapture::None, nodes.get(index).ok_or(TABLE_LIMIT)?.row)
             } else if let TyView::FnDef(item, _) = self.view(raw) {
                 let row = self.invocation_row(item, &mut fresh, allowed, EffectRow::PURE)?;
-                (CallableCapture::None, row.into())
+                (CallableCapture::None, EffectRowSet::from_row(row))
             } else if let TyView::FnPtr(..) = self.view(raw) {
                 let ptr = self.ty.shallow_resolve(raw);
                 let row = self.ty.declared_fn_effects(ptr).unwrap_or(EffectSet::HOST_ALL);
-                (CallableCapture::None, row.into())
+                (CallableCapture::None, EffectRowSet::concrete(row))
             } else {
                 continue;
             };
@@ -845,7 +847,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 {
                     let ptr = self.ty.shallow_resolve(target);
                     let allowed = self.ty.declared_fn_effects(ptr).unwrap_or(EffectSet::HOST_ALL);
-                    self.require_effects(expr, EffectSet::DIVERGE.into(), allowed.into(), false);
+                    self.require_effects(
+                        expr,
+                        EffectRowSet::concrete(EffectSet::DIVERGE),
+                        EffectRowSet::concrete(allowed),
+                        false,
+                    );
                 }
             } else if kind == AdjustKind::ClosureFnPointer {
                 let (source, owner) = self.closure_pointer_source(i, expr)?;
@@ -935,6 +942,9 @@ mod tests {
         }
         fn const_value(&self, seal: Seal, item: ItemKey) -> Fetch<Option<u64>> {
             self.0.const_value(seal, item)
+        }
+        fn const_bits(&self, seal: Seal, item: ItemKey) -> Fetch<Option<u128>> {
+            self.0.const_bits(seal, item)
         }
         fn opaque_hidden(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {
             self.0.opaque_hidden(seal, item)

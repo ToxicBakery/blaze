@@ -122,7 +122,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // reverse LUB probe reuses one type proof for all previous arms.
         if let TyView::Pat(base, ranges) = self.view(b) {
             if a != b && self.body.package_edition().allows_pattern_widening()
-                && self.commit_if(|m| -> Result<_, Stop> {
+                && self.commit_if(|m| -> Result<Option<()>, Stop> {
                     Ok(m.refinement_accepts(a, base, ranges, cause)?.then_some(()))
                 })?.is_some()
             {

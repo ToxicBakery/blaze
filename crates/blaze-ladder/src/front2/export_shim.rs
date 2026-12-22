@@ -468,7 +468,39 @@ pub fn definition_in<'n, 'a, S: NamesSource<'n>>(
             return Ok(Some(found));
         }
     }
-    if let Some(found) = definition_in_tier(names, crates, override_crates, symbol, sig_shape, false, alloc)? {
+    // Skip a single pinned toolchain crate shadowed by a linked non-toolchain crate of the same
+    // crate name (e.g. workspace `blaze_sys` shadowing shelf `blaze_sys` pulled via `sysroot.bstd`).
+    // Duplicate non-toolchain crates or multiple toolchain crates still report `DefinedTwice`.
+    let mut skip = Covariant::new(Vec::new(), alloc);
+    with alloc = alloc { skip.extend_from_slice(override_crates); }
+    for &krate in crates {
+        if !names.is_toolchain_crate(krate) {
+            continue;
+        }
+        let Some(name) = names.root_module(krate).and_then(|m| names.module_path(m)) else {
+            continue;
+        };
+        let mut non_toolchain = false;
+        let mut toolchain_count = 0usize;
+        for &other in crates {
+            let Some(other_name) = names.root_module(other).and_then(|m| names.module_path(m)) else {
+                continue;
+            };
+            if other_name == name {
+                if names.is_toolchain_crate(other) {
+                    toolchain_count += 1;
+                } else {
+                    non_toolchain = true;
+                }
+            }
+        }
+        if non_toolchain && toolchain_count == 1 {
+            with alloc = alloc { skip.push(krate); }
+        }
+    }
+    skip.sort_unstable();
+    crate::guarded::dedup_sorted(&mut skip);
+    if let Some(found) = definition_in_tier(names, crates, skip.as_slice(), symbol, sig_shape, false, alloc)? {
         return Ok(Some(found));
     }
     if is_compiler_builtins_runtime_symbol(symbol) {

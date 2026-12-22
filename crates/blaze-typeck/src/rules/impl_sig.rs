@@ -175,6 +175,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             for clause in impl_preds.clauses {
                 m.assume_pclause(*clause, impl_preds.types, Lower::Assumed)?;
             }
+            for &(index, ty) in impl_consts.params {
+                let ct = m.mk(TyView::ConstParam(index))?;
+                let ty = m.lower(impl_consts.types, ty, Lower::Assumed, Cause::Body)?;
+                m.ty.assume_const_param(ct, ty)?;
+            }
 
             // 2. Build `trait_subst` mapping `[Self, trait_args.., method_own..]` into `owner`'s
             //    generic parameter indices, and `impl_ident` mapping `owner`'s own indices to

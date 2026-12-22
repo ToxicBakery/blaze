@@ -111,6 +111,10 @@ impl<const N: usize> World for WithRegions<N> {
         World::const_value(&self.fx, seal, item)
     }
 
+    fn const_bits(&self, seal: Seal, item: ItemKey) -> Fetch<Option<u128>> {
+        World::const_bits(&self.fx, seal, item)
+    }
+
     fn opaque_hidden(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {
         World::opaque_hidden(&self.fx, seal, item)
     }

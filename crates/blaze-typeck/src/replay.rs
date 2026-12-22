@@ -120,7 +120,7 @@ fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Q
             reads.lang_path(item)?;
         }
         Question::Const(item) => {
-            reads.const_value(item)?;
+            reads.const_bits(item)?;
         }
         Question::Opaque(item) => {
             reads.opaque_hidden(item)?;

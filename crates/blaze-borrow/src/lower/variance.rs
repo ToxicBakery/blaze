@@ -290,6 +290,105 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         Ok(())
     }
 
+    /// Mark each slot in `t` that must stay pinned on a field binder read.
+    /// Slots inside `FnPtr` or `Dynamic` stay pinned only if an enclosing path is invariant.
+    pub(crate) fn binder_pinned_slots(&self, t: TyD, out: &mut ScratchVec<bool, A>, e: ExprId) -> Result<(), Refusal> {
+        use crate::{Columns, Pos, RegionTypes, Variances};
+        #[derive(Clone, Copy)]
+        enum BinderStep {
+            Ty { ty: PTy, variance: Variance, enclosing_in: bool, inside_binder: bool },
+            Pos(bool),
+        }
+        out.clear();
+        if !<R::Grain as crate::lower::grain::Grain>::SLOTS || self.plant == Plant::NoVariance {
+            return Ok(());
+        }
+        let n = self.npos_d(t, e)?;
+        if n > MOST_POSITIONS {
+            return self.refuse(Form::Bound, e);
+        }
+        let mut bodies: ScratchVec<(PTy, SlotCount), A> = ScratchVec::new_in(self.alloc);
+        self.body_slots(t.ty, &mut bodies, e)?;
+        let facts: &'b F = self.facts;
+        let arity = FactsArity { facts };
+        let types = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &bodies);
+        let mut todo: SmallStack<BinderStep, 16, A> = SmallStack::new_in(self.alloc);
+        match t.wrap {
+            Some(m) => {
+                let inner = under_ref(m);
+                todo.push(BinderStep::Ty {
+                    ty: t.ty,
+                    variance: inner,
+                    enclosing_in: inner == Variance::In,
+                    inside_binder: false,
+                });
+                todo.push(BinderStep::Pos(false));
+            }
+            None => todo.push(BinderStep::Ty {
+                ty: t.ty,
+                variance: Variance::Co,
+                enclosing_in: false,
+                inside_binder: false,
+            }),
+        }
+        let mut steps = 0u32;
+        while let Some(step) = todo.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS || out.len() > crate::index32(MOST_POSITIONS) {
+                return self.refuse(Form::Bound, e);
+            }
+            let (ty, v, enclosing_in, inside_binder) = match step {
+                BinderStep::Pos(pin) => {
+                    out.push(pin);
+                    continue;
+                }
+                BinderStep::Ty { ty, variance, enclosing_in, inside_binder } => {
+                    (ty, variance, enclosing_in, inside_binder)
+                }
+            };
+            let own = match types.own(ty) {
+                Ok(own) => own,
+                Err(u) => return self.uncounted(u, e),
+            };
+            let kids = match types.kids(ty) {
+                Ok(kids) => kids,
+                Err(u) => return self.uncounted(u, e),
+            };
+            let enters_binder = matches!(self.node(ty, e)?, PNode::FnPtr(..) | PNode::Dynamic(_));
+            let child_in_binder = inside_binder || enters_binder;
+            for j in (0..kids.len()).rev() {
+                let Some(c) = kids.get(j) else { return self.refuse(Form::Malformed, e) };
+                let child_v = match types.variance(ty, Pos::Kid(j)) {
+                    Ok(x) => v.then(x),
+                    Err(u) => return self.uncounted(u, e),
+                };
+                let child_enclosing = if child_in_binder {
+                    enclosing_in
+                } else {
+                    child_v == Variance::In
+                };
+                todo.push(BinderStep::Ty {
+                    ty: c,
+                    variance: child_v,
+                    enclosing_in: child_enclosing,
+                    inside_binder: child_in_binder,
+                });
+            }
+            for j in (0..own.get()).rev() {
+                let own_v = match types.variance(ty, Pos::Own(j)) {
+                    Ok(x) => v.then(x),
+                    Err(u) => return self.uncounted(u, e),
+                };
+                let pin = if inside_binder { enclosing_in } else { own_v == Variance::In };
+                todo.push(BinderStep::Pos(pin));
+            }
+        }
+        if u32::try_from(out.len()) != Ok(n) {
+            return self.refuse(Form::Malformed, e);
+        }
+        Ok(())
+    }
+
     fn invariant_positions(&self, t: TyD, n: u32, out: &mut ScratchVec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
         let top_ref = t.wrap.is_some() || matches!(self.node(t.ty, e)?, PNode::Ref(..) | PNode::OutRef(_));
         for k in 0..n {

@@ -78,10 +78,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let list = self.mk_list(&all)?;
         let ty = self.mk(TyView::FnPtr(list, header))?;
         let ty = match self.reads.fn_effect_row(k)? {
-            Some(EffectRow::Concrete(effects)) => self.ty.with_fn_effects(ty, effects)?,
+            Some(EffectRow::Concrete(effects)) if effects != EffectSet::HOST_ALL => {
+                self.ty.with_fn_effects(ty, effects)?
+            }
             // A pointer cannot express a free tail. Cover every possible instantiation.
             Some(EffectRow::Poly { .. }) => self.ty.with_fn_effects(ty, EffectSet::ALL_HOST_AND_DEVICE)?,
-            None => ty,
+            Some(EffectRow::Concrete(_)) | None => ty,
         };
         Ok(Reify::Ptr { ty, list, header, gated })
     }

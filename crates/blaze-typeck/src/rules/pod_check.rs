@@ -37,6 +37,12 @@ pub const MAX_WALK_DEPTH: usize = 32;
 /// Maximum total visit steps during one layout traversal (Rule 18: bounds DAG fan-out).
 pub const MAX_WALK_STEPS: usize = 4096;
 
+/// Maximum nesting depth for transitive POD/Zeroable marker discovery across pointer-bearing types.
+pub const MAX_MARKER_DEPTH: usize = 128;
+
+/// Maximum total visit steps for transitive POD/Zeroable marker discovery per root type.
+pub const MAX_MARKER_STEPS: usize = 65_536;
+
 /// Typed error produced by [`check_pod_adt`], [`check_zeroable_adt`], [`check_no_padding_adt`],
 /// and [`check_safe_transmute_call`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1360,14 +1366,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         });
         for entry in patterns.chain(exprs) {
             let (site, root) = entry?;
-            let mut import_steps = MAX_WALK_STEPS;
+            let mut import_steps = MAX_MARKER_STEPS * 4;
             queue.clear();
             with alloc = alloc { queue.try_push(root) }
                 .map_err(|r| crate::error::table_alloc(r.why))?;
             // Retain processed entries so the queue length charges every edge,
             // including repeated children, against this root's step budget.
             let mut start = 0;
-            for depth in 0..=MAX_WALK_DEPTH {
+            for depth in 0..=MAX_MARKER_DEPTH {
                 let end = queue.len();
                 for cursor in start..end {
                     let ty = *queue.get(cursor).ok_or(CheckError::Limit(crate::error::Limit::Steps))?;
@@ -1387,7 +1393,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // All variants index the same flat field column. Charge it
                     // before appending the node's ordinary portable children.
                     let first = queue.len();
-                    let room = if depth == MAX_WALK_DEPTH { 0 } else { MAX_WALK_STEPS - first };
+                    let room = if depth == MAX_MARKER_DEPTH { 0 } else { MAX_MARKER_STEPS - first };
                     let remaining = room.checked_sub(def.map_or(0, |d| d.fields.len()))
                         .ok_or(CheckError::Limit(crate::error::Limit::Steps))?;
                     with alloc = alloc {
@@ -2125,12 +2131,12 @@ mod tests {
         let mut fx = Fx::new();
         let byte = fx.u8();
         let mut deep = byte;
-        for _ in 0..super::MAX_WALK_DEPTH {
+        for _ in 0..super::MAX_MARKER_DEPTH {
             deep = fx.r(Mutbl::Not, deep);
         }
         let too_deep = fx.r(Mutbl::Not, deep);
-        let wide = fx.tuple(&[byte; super::MAX_WALK_STEPS - 1]);
-        let too_wide = fx.tuple(&[byte; super::MAX_WALK_STEPS]);
+        let wide = fx.tuple(&[byte; super::MAX_MARKER_STEPS - 1]);
+        let too_wide = fx.tuple(&[byte; super::MAX_MARKER_STEPS]);
         // Every back edge has a distinct instantiation, so only the bound stops it.
         let param = fx.param(0);
         let growing = fx.tuple_strukt("Growing", 1, &[param]);

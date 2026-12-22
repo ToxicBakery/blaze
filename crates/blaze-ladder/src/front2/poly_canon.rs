@@ -1481,6 +1481,8 @@ impl IntrinsicClass {
             | Which::CallerLocation
             | Which::UbChecks
             | Which::OverflowChecks
+            | Which::VtableSize
+            | Which::VtableAlign
             | Which::CompareBytes => IntrinsicClass::NoTypeDependence,
 
             Which::PtrGuaranteedCmp | Which::PtrMask => IntrinsicClass::OpaquePtr,

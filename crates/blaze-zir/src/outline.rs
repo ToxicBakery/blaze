@@ -442,7 +442,7 @@ impl<'a> OutlineItem<'a> {
 
     fn visibility_parts(self) -> (WrittenVis<Range>, bool) {
         let view = self.outline.view;
-        let private = (WrittenVis::Private, false);
+        let private: (WrittenVis<Range>, bool) = (WrittenVis::<Range>::Private, false);
         let Some(inst) = self.direct_nodes().find(|&inst| view.data.get(inst)
             .is_some_and(|&data| data & u64::from(u16::MAX) == u64::from(u16::from(K::VISIBILITY)))) else {
             return private;

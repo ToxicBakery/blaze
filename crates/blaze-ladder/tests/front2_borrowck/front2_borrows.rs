@@ -1780,6 +1780,17 @@ fn copy_outlives_match_guard_tuple_rest_err<'short>(pair: (u8, u8, OutlivesToken
     }
 }
 
+type DynSliceCb<'a> = &'a dyn Fn(&[f64]) -> usize;
+struct DynSliceHolder<'a> {
+    fun: DynSliceCb<'a>,
+}
+fn take_dyn_slice_cb(_fun: DynSliceCb<'_>) {}
+impl<'a> DynSliceHolder<'a> {
+    fn call_field_dyn_cb_ok(&self) {
+        take_dyn_slice_cb(self.fun);
+    }
+}
+
 fn main() {}
 "#;
 
@@ -1878,6 +1889,7 @@ fn dyn_closure_expectation_and_conditional_copy_projection() {
         "copy_outlives_fn_ptr_hrtb_ok",
         "copy_outlives_fn_ptr_hrtb_in_closure_ok",
         "copy_outlives_fn_ptr_same_lt_ok",
+        "call_field_dyn_cb_ok",
         "PROMOTED_OUTLIVES",
     ] {
         let body = find(ok_fn);

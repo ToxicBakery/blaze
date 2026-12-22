@@ -697,3 +697,104 @@ fn object_without_trait_arguments_still_checks_the_selected_impl_and_trait() {
         }
     }
 }
+
+
+#[test]
+fn call_argument_reification_uses_expected_fn_ptr_parameter_regions() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        EarlyToConcreteOk,
+        LateToHigherRankedOk,
+        StaticToConcreteRejects,
+        EarlyToHigherRankedRejects,
+    }
+
+    let mut fx = Fx::new();
+    let byte = fx.u8();
+    let slice = fx.ty(PNode::Slice(byte));
+    let slice_ref = fx.r(Mutbl::Not, slice);
+    let view_adt = fx.strukt("SliceView", 0, &[("data", slice_ref)]);
+    let view_ty = fx.adt(view_adt, &[]);
+    let ptr = callback(&mut fx, slice_ref, view_ty);
+    let wrap_fn = fx.func("wrap", 0, &[slice_ref], view_ty, Default::default());
+    let consume_fn = fx.func("consume", 0, &[slice_ref, ptr], view_ty, Default::default());
+    let owner = fx.func("owner", 0, &[slice_ref], view_ty, Default::default());
+    fx.finish();
+
+    for mode in [
+        Mode::EarlyToConcreteOk,
+        Mode::LateToHigherRankedOk,
+        Mode::StaticToConcreteRejects,
+        Mode::EarlyToHigherRankedRejects,
+    ] {
+        let mut b = Bb::new();
+        let data = b.param("data");
+        let data_expr = b.local(data);
+        let wrap_expr = b.path(&["wrap"]);
+        let consume_expr = b.path(&["consume"]);
+        let call = b.call(consume_expr, &[data_expr, wrap_expr]);
+        let root = b.block(&[], Some(call));
+        let mut view = b.view(owner, root);
+        view.types = fx.t.view();
+
+        let mut d = Decls::new();
+        d.adt(view_adt, 1);
+        d.field(view_adt, 0, 0, slice_ref, &[P0]);
+        d.func(
+            owner,
+            FnHead {
+                lifetimes: 1,
+                late: &[0],
+                outlives: &[],
+                inputs: &[slice_ref],
+                output: view_ty,
+                slots: &[P0, P0],
+            },
+        );
+        let (wrap_lts, wrap_late, wrap_slots): (u32, &[u32], &[Region]) = match mode {
+            Mode::EarlyToConcreteOk | Mode::EarlyToHigherRankedRejects => (1, &[], &[P0, P0]),
+            Mode::LateToHigherRankedOk => (1, &[0], &[P0, P0]),
+            Mode::StaticToConcreteRejects => (0, &[], &[Region::Static, Region::Static]),
+        };
+        d.func(
+            wrap_fn,
+            FnHead {
+                lifetimes: wrap_lts,
+                late: wrap_late,
+                outlives: &[],
+                inputs: &[slice_ref],
+                output: view_ty,
+                slots: wrap_slots,
+            },
+        );
+        let (consume_slots, expect_reject): (&[Region], bool) = match mode {
+            Mode::EarlyToConcreteOk => (&[P0, P0, P0, P0], false),
+            Mode::LateToHigherRankedOk => (
+                &[P0, Region::Late { binder: 0, var: 0 }, Region::Late { binder: 0, var: 0 }, P0],
+                false,
+            ),
+            Mode::StaticToConcreteRejects => (&[P0, P0, P0, P0], true),
+            Mode::EarlyToHigherRankedRejects => (
+                &[P0, Region::Late { binder: 0, var: 0 }, Region::Late { binder: 0, var: 0 }, P0],
+                true,
+            ),
+        };
+        d.func(
+            consume_fn,
+            FnHead {
+                lifetimes: 1,
+                late: &[0],
+                outlives: &[],
+                inputs: &[slice_ref, ptr],
+                output: view_ty,
+                slots: consume_slots,
+            },
+        );
+        let world = World { holder: Some(view_adt), ..World::default() };
+        let run = crate::must_ok(
+            fixture::run(&fx, &view, &world, &d, Plant::None),
+            "call argument reification",
+        );
+        expect_outlives(&run, expect_reject);
+    }
+}

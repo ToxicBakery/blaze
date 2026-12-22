@@ -1445,6 +1445,7 @@ const OPEN: u8 = 1;
 struct Row {
     bits: u8,
     open: u8,
+    destructured: bool,
     origin: Option<blaze_flow::flow::Span>,
     /// An implicit by-value context move on any incoming path. Ordinary
     /// flow move facts cannot see the destructor arguments selected here.
@@ -1455,6 +1456,7 @@ impl Row {
     fn join(&mut self, other: Self) {
         self.bits |= other.bits;
         self.open |= other.open;
+        self.destructured |= other.destructured;
         self.origin = self.origin.or(other.origin);
         self.consumed_at = self.consumed_at.or(other.consumed_at);
     }
@@ -2658,6 +2660,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     fn zero(&self, st: &mut State<A>, p: Place) {
         for q in self.subtree(p) {
             st[q].bits = 0;
+            st[q].destructured = false;
             st[q].origin = None;
         }
     }
@@ -3324,7 +3327,9 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                             self.moved(st, src);
                         }
                         if let Ok(i) = self.destructures.binary_search_by_key(&s, |&(stmt, _)| stmt) {
-                            st[self.destructures[i].1.index()].bits &= !L;
+                            let place = self.destructures[i].1.index();
+                            st[place].bits &= !L;
+                            st[place].destructured = true;
                         }
                         self.write_dest(st, dest, s, out.as_deref_mut());
                         if !self.untracked(dest) {
@@ -3459,11 +3464,13 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             self.reopen_all(st);
             return;
         }
-        // Reassembling a destructured value makes its own mark live again.
+        // Reassembling a destructured value makes its own mark live again,
+        // without resurrecting a `#[blaze::consumes]` parameter on field mutation.
         let mut cur = self.flow.places[dest.index()].parent;
         while let Some(a) = cur {
-            if self.own[a.index()] & L != 0 {
+            if self.own[a.index()] & L != 0 && st[a.index()].destructured {
                 st[a.index()].bits |= L;
+                st[a.index()].destructured = false;
             }
             cur = self.flow.places[a.index()].parent;
         }
@@ -3956,9 +3963,9 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         dirty_words[start.index() / 64] |= 1u64 << (start.index() % 64);
         let mut edge = State::new_in(m, self.alloc);
         let mut targets: Vec<(Block, Option<(Stmt, u32)>), A> = Vec::new_in(self.alloc);
-        // Each row's bits only grow: four row bits, OPEN, origin and context move.
+        // Each row's bits only grow: four row bits, OPEN, destructured, origin and context move.
         let blocks = Cast::<usize, u64>::widen(nb);
-        let limit = blocks.saturating_mul(Cast::<usize, u64>::widen(m)).saturating_mul(7)
+        let limit = blocks.saturating_mul(Cast::<usize, u64>::widen(m)).saturating_mul(8)
             .saturating_add(blocks).saturating_add(1);
         let mut pops = 0u64;
         // Word-parallel 64-block bitset pop preserving exact lowest-block-index order.

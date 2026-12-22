@@ -95,6 +95,12 @@ impl ContentHash for u64 {
     }
 }
 
+impl ContentHash for u128 {
+    fn hash_into(&self, h: &mut StableHasher) {
+        h.u128(*self);
+    }
+}
+
 impl ContentHash for bool {
     fn hash_into(&self, h: &mut StableHasher) {
         h.tag(u8::from(*self));

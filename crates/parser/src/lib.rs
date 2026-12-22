@@ -330,7 +330,10 @@ impl Reparser {
         first_child: Option<SyntaxKind>,
         parent: Option<SyntaxKind>,
     ) -> Option<Reparser> {
-        grammar::reparser(node, first_child, parent).map(Reparser)
+        match grammar::reparser::<sink::EventSink>(node, first_child, parent) {
+            Some(f) => Some(Reparser(f)),
+            None => None,
+        }
     }
 
     /// One item of a source file's top level, parsed as that level parses it. The parse goes

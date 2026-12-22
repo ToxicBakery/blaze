@@ -453,6 +453,11 @@ pub trait TypeCtx {
         0
     }
 
+    /// Assumes that const generic parameter `ct` has declared type `ty` in the parameter environment.
+    fn assume_const_param(&mut self, _ct: Ty, _ty: Ty) -> Result<(), CheckError> {
+        Ok(())
+    }
+
     /// Appends the inherent associated items for `(shape, name)` into `out`, using the
     /// stretch-reused [`crate::FactCache`] when available so repeated method/path probes across
     /// bodies skip redundant world scans while still replaying exact read observations (Rule 21).

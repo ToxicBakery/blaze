@@ -355,7 +355,10 @@ impl<'a> W<'_, '_, 'a> {
                         self.code(":")?;
                         self.range(ty)?;
                     }
-                    ParamKind::Type { .. } => {
+                    ParamKind::Type { linear, .. } => {
+                        if *linear {
+                            self.code("#[blaze::linear]")?;
+                        }
                         self.range(&param.name)?;
                         if bound {
                             self.code(":")?;
@@ -382,7 +385,7 @@ impl<'a> W<'_, '_, 'a> {
             self.code(">")?;
         }
         let types = || adt.params().iter().filter(|it| matches!(it.kind, ParamKind::Type { .. }));
-        let bounded = types().any(|it| matches!(it.kind, ParamKind::Type { bounds: Some(_) }));
+        let bounded = types().any(|it| matches!(it.kind, ParamKind::Type { bounds: Some(_), .. }));
         let copies = copy && (types().next().is_some() || !adt.assoc().is_empty());
         let traits = bound && !adt.assoc().is_empty();
         if adt.predicates().is_empty() && !bounded && !copies && !traits {
@@ -404,7 +407,7 @@ impl<'a> W<'_, '_, 'a> {
             }
         }
         for param in types() {
-            if let ParamKind::Type { bounds: Some(bounds) } = &param.kind {
+            if let ParamKind::Type { bounds: Some(bounds), .. } = &param.kind {
                 self.range(&param.name)?;
                 self.code(":")?;
                 self.range(bounds)?;

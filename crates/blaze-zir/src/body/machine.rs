@@ -5819,7 +5819,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let values = self.vals.0.get(u32_to_usize(f.base)..)?;
         // Preserve Invalid even for a recovered empty list. Only skip the
         // malformed list; the surrounding header must still pass fold_header.
-        let mut rejected = 0..0;
+        let mut rejected = 0usize..0;
         if hazards == UnsafeHazards::Invalid {
             let start = values.iter().position(|v| v.v == V::Tok(UNSAFE_KW))?.checked_add(1)?;
             let (open, tail) = values.get(start..)?.split_first()?;

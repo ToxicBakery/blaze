@@ -32,6 +32,8 @@ struct Top100World {
     inst_copy: Option<InstCopy<'static>>,
     inst_drop: Option<bool>,
     field_counts: Vec<(ItemKey, u32)>,
+    fields: Vec<(ItemKey, u32, Name, u32)>,
+    field_regions: Vec<(ItemKey, u32, u32, &'static [FieldRegion])>,
     variant_field_counts: Vec<(ItemKey, u32, u32)>,
     assoc_items: Vec<(ItemKey, Name, ItemKey)>,
     implied_params: Vec<(u32, Region)>,
@@ -59,6 +61,8 @@ impl Top100World {
                 inst_copy: None,
                 inst_drop: None,
                 field_counts: Vec::new(),
+                fields: Vec::new(),
+                field_regions: Vec::new(),
                 variant_field_counts: Vec::new(),
                 assoc_items: Vec::new(),
                 implied_params: Vec::new(),
@@ -87,6 +91,8 @@ impl Top100World {
         self.deref_impls.free();
         self.copy_args_none.free();
         self.field_counts.free();
+        self.fields.free();
+        self.field_regions.free();
         self.variant_field_counts.free();
         self.assoc_items.free();
         self.implied_params.free();
@@ -160,8 +166,8 @@ impl Facts for Top100World {
     fn is_fn_trait(&self, trait_: ItemKey) -> bool {
         self.fn_traits.contains(&trait_)
     }
-    fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> {
-        None
+    fn field(&self, adt: ItemKey, variant: u32, name: Name) -> Option<u32> {
+        self.fields.iter().find(|&&(k, v, n, _)| k == adt && v == variant && n == name).map(|&(_, _, _, i)| i)
     }
     fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> {
         None
@@ -169,8 +175,8 @@ impl Facts for Top100World {
     fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<FieldLead> {
         None
     }
-    fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[FieldRegion]> {
-        None
+    fn field_regions(&self, adt: ItemKey, variant: u32, field: u32) -> Option<&[FieldRegion]> {
+        self.field_regions.iter().find(|&&(k, v, f, _)| k == adt && v == variant && f == field).map(|&(_, _, _, r)| r)
     }
     fn field_count(&self, adt: ItemKey, variant: u32) -> Option<u32> {
         if let Some(&(_, _, n)) = self.variant_field_counts.iter().find(|&&(k, v, _)| k == adt && v == variant) {
@@ -2986,5 +2992,111 @@ fn wave26c_equator_vtable_adt_param_callable_and_soundness() {
     assert!(
         matches!(bad_self, Err(Refusal { form: Form::CalleeValueUnknown, .. })),
         "NEGATIVE 2 (equator): mismatched impl self_col.ty() must refuse CalleeValueUnknown, got {bad_self:?}"
+    );
+}
+
+
+/// Shared reborrow of a higher-ranked trait object field (`&*self.cb` where
+/// `self.cb: &'a dyn for<'b> Eval(&'b [u8]) -> u8`) opens the field binder placeholder.
+/// A direct call with `self.cb` passes borrow check, while a mutable reborrow stays rigid.
+#[test]
+fn shared_reborrow_of_higher_ranked_dyn_field_opens_field_binder() {
+    let mut fx = Fx::new();
+    let byte = fx.u8();
+    let slice = fx.ty(PNode::Slice(byte));
+    let arg_ref = fx.r(Mutbl::Not, slice);
+    let args_tuple = fx.list(&[arg_ref]);
+    let tup = fx.ty(PNode::Tuple(args_tuple));
+    let eval_tr = fx.tr("Eval", 2, Default::default(), &[]);
+    let tr_args = fx.list(&[tup]);
+    let ex = fx.ty(PNode::ExTrait(eval_tr, tr_args));
+    let preds = fx.list(&[ex]);
+    let dyn_ty = fx.ty(PNode::Dynamic(preds));
+    let dyn_ref = fx.r(Mutbl::Not, dyn_ty);
+    let holder_k = fx.strukt("Holder", 0, &[("cb", dyn_ref)]);
+    let holder_ty = fx.adt(holder_k, &[]);
+    let self_ref = fx.r(Mutbl::Not, holder_ty);
+    let unit = fx.unit();
+    let helper = fx.func("helper", 0, &[dyn_ref], unit, Default::default());
+    let caller = fx.func("caller", 0, &[self_ref], unit, Default::default());
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.adt(holder_k, 1);
+    decls.trait_(eval_tr, 0);
+    decls.field(
+        holder_k,
+        0,
+        0,
+        dyn_ref,
+        &[P0, P0, Region::Late { binder: 0, var: 0 }],
+    );
+    decls.func(
+        helper,
+        FnHead {
+            lifetimes: 1,
+            late: &[0],
+            outlives: &[],
+            inputs: &[dyn_ref],
+            output: unit,
+            slots: &[P0, P0, Region::Late { binder: 0, var: 0 }],
+        },
+    );
+    decls.func(
+        caller,
+        FnHead {
+            lifetimes: 2,
+            late: &[0, 1],
+            outlives: &[(P0, P1)],
+            inputs: &[self_ref],
+            output: unit,
+            slots: &[P1, P0],
+        },
+    );
+
+    let mut world = Top100World::guarded();
+    const CO1: [Variance; 1] = [Variance::Co];
+    const FIELD_CB: [FieldRegion; 3] = [
+        FieldRegion::Lifetime(0),
+        FieldRegion::Lifetime(0),
+        FieldRegion::Bound(0),
+    ];
+    with alloc = test_alloc() {
+        world.adts.push((
+            holder_k,
+            AdtFacts {
+                copy: false,
+                drop_impl: false,
+                needs_drop: false,
+                lifetimes: 1,
+                union: false,
+                is_enum: false,
+                is_box: false,
+            },
+        ));
+        world.variances.push((holder_k, &CO1));
+        world.field_counts.push((holder_k, 1));
+        world.fields.push((holder_k, 0, Name::of("cb"), 0));
+        world.field_regions.push((holder_k, 0, 0, &FIELD_CB));
+        world.trait_lts.push((eval_tr, 0));
+    }
+
+    let mut b = Bb::new();
+    let p_self = b.param("self_");
+    let l_self = b.local(p_self);
+    let cb = b.field_expr(l_self, "cb");
+    let deref_cb = b.deref_expr(cb);
+    let reborrow = b.borrow(Mutbl::Not, deref_cb);
+    let call_fn = b.path(&["helper"]);
+    let call = b.call(call_fn, &[reborrow]);
+    let root = b.block(&[], Some(call));
+    let run = crate::must_ok(
+        run_world(&fx, &b, caller, root, &world, &decls),
+        "shared reborrow of higher-ranked dyn field",
+    );
+    assert!(
+        run.lines.is_empty(),
+        "shared reborrow of higher-ranked dyn field must pass borrow check: {:?}",
+        run.lines
     );
 }

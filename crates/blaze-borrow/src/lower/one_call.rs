@@ -1533,7 +1533,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
             for &(ty, at) in operands {
-                sc.args.push(self.value_slots(ty, at, &caller, &mut sc.col, &mut sc.seen, imp, e)?);
+                sc.args.push(self.value_slots(ty, at, &caller, &mut sc.col, &mut sc.seen, true, imp, e)?);
             }
             let (static_, own, bounds) = self.owner_regions(&sc.closure_rows, &mut sc.seen, e)?;
             let sel = CallSel {
@@ -1618,32 +1618,109 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         Ok(true)
     }
 
-    /// The rigid instance is local to this proof. Keeping the pointer's ordinary
-    /// place column separate lets a subsequent read instantiate its binder anew.
+    /// Read the expected `FnPtr` parameter region column when `e` is a direct argument
+    /// of an outer `Call` or `MethodCall`. Return `Ok(true)` when the formal parameter
+    /// is a `PNode::FnPtr` with `want` region slots.
+    fn expected_call_fn_ptr_regions(
+        &self,
+        e: ExprId,
+        want: usize,
+        out: &mut ScratchVec<Region, A>,
+    ) -> Result<bool, Refusal> {
+        let Some((top, parent, pex)) = self.enclosing_use(e) else {
+            return Ok(false);
+        };
+        let (args_list, receiver_offset, callee_item) = if let blaze_typeck::Expr::Call { callee, args } = pex {
+            let callee_ty = self.expr_ty(callee)?;
+            let item = if let Ok(PNode::FnDef(item, _)) = self.node(callee_ty, parent) {
+                item
+            } else if let Some((item, _)) = self.callee_of(parent) {
+                item
+            } else {
+                return Ok(false);
+            };
+            (args, 0usize, item)
+        } else if let blaze_typeck::Expr::MethodCall { args, .. } = pex {
+            let Some((item, _)) = self.callee_of(parent) else {
+                return Ok(false);
+            };
+            (args, 1usize, item)
+        } else {
+            return Ok(false);
+        };
+        let Ok(arg_start) = usize::try_from(args_list.start) else {
+            return Ok(false);
+        };
+        let Ok(arg_len) = usize::try_from(args_list.len) else {
+            return Ok(false);
+        };
+        let Some(args) = arg_start.checked_add(arg_len).and_then(|end| self.body.expr_lists.get(arg_start..end)) else {
+            return Ok(false);
+        };
+        let Some(pos) = args.iter().position(|&arg| arg == top) else {
+            return Ok(false);
+        };
+        let facts: &'b F = self.facts;
+        let Ok(life) = facts.regions().sig(callee_item) else {
+            return Ok(false);
+        };
+        let arity = FactsArity { facts };
+        let head_tys = facts.region_tys().unwrap_or(self.tys);
+        let heads = Columns::new(head_tys, &arity, &arity);
+        let mut inputs = ScratchVec::new_in(self.alloc);
+        if crate::inst::split_fn_col_into(&heads, callee_item, life.col, &mut inputs).is_err() {
+            return Ok(false);
+        }
+        let formal = inputs.len();
+        let supplied = args.len().saturating_add(receiver_offset);
+        let source_idx = pos.saturating_add(receiver_offset);
+        let param_idx = if supplied <= formal && self.validate_call_slots(parent, supplied, formal)? {
+            self.call_param_slot(parent, source_idx, supplied, formal)?
+        } else {
+            source_idx
+        };
+        let Some(param) = inputs.get(param_idx) else {
+            return Ok(false);
+        };
+        if !matches!(head_tys.node(param.ty), Ok(PNode::FnPtr(..))) || param.col.len() != want {
+            return Ok(false);
+        }
+        out.extend_from_slice(param.col);
+        Ok(true)
+    }
+
+    /// Build a rigid instance for `FnDef` to `FnPtr` reification.
+    /// Return `Ok(None)` when the outer call parameter gives a concrete `FnPtr` with no
+    /// `Region::Late` slots, because the ordinary call relation checks all free regions.
     fn reification_origins(
         &mut self,
         kids: &[PTy],
         target: SlotRange,
         origins: &[Origin],
         e: ExprId,
-    ) -> Result<ScratchVec<Origin, A>, Refusal> {
+    ) -> Result<Option<ScratchVec<Origin, A>>, Refusal> {
         let mut rigid = ScratchVec::new_in(self.alloc);
         rigid.extend_from_slice(origins);
         let record = (e, blaze_typeck::ClosureParamRegion::WRITTEN_CALLABLE);
         let mut regions = ScratchVec::new_in(self.alloc);
         let Some(n_inputs) = kids.len().checked_sub(1) else { return self.refuse(Form::Malformed, e) };
-        if !self.written_regions(record).is_empty()
-            && (!self.written_callable_slots(record, kids, n_inputs, false, true, &mut regions, e)?
-                || regions.len() != target.count().len())
-        {
-            return self.refuse(Form::Malformed, e);
-        }
+        let from_call_param = if !self.written_regions(record).is_empty() {
+            if !self.written_callable_slots(record, kids, n_inputs, false, true, &mut regions, e)?
+                || regions.len() != target.count().len()
+            {
+                return self.refuse(Form::Malformed, e);
+            }
+            false
+        } else {
+            self.expected_call_fn_ptr_regions(e, target.count().len(), &mut regions)?
+        };
         let mut bound = BTreeMap::new_in(self.alloc);
         let static_ = self.universal(Region::Static);
+        let mut has_rigid = !from_call_param;
         for (i, slot) in target.slots().enumerate() {
             let Some(o) = rigid.get_mut(slot.index()) else { return self.refuse(Form::Malformed, e) };
-            // A bare portable FnPtr carries no lifetime identities. Without a
-            // written column, prove the stronger contract for independent slots.
+            // A bare portable FnPtr has no lifetime identities. Without a written
+            // column or a call parameter signature, prove independent slots.
             let key = match regions.get(i).copied() {
                 Some(Region::Static) => {
                     self.b.subset(*o, static_);
@@ -1651,7 +1728,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     *o = static_;
                     continue;
                 }
-                Some(r @ Region::Late { .. }) => r,
+                Some(r @ Region::Late { .. }) => {
+                    has_rigid = true;
+                    r
+                }
+                Some(Region::Param(_)) if from_call_param => continue,
                 Some(Region::Param(_)) => return self.refuse(Form::Malformed, e),
                 None => {
                     let Ok(var) = u32::try_from(i) else { return self.refuse(Form::Bound, e) };
@@ -1664,7 +1745,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 ph
             });
         }
-        Ok(rigid)
+        Ok(has_rigid.then_some(rigid))
     }
 
     /// A missing signature is immaterial only for closed, region-free types.
@@ -1827,13 +1908,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     Err(u) => return self.one_refuse(item, OneRuleWhy::counted(u, CountAt::Value), e),
                 };
                 let Some(pi) = at else { return self.refuse(Form::Malformed, e) };
-                self.place_slots(synthetic, n, pi, &mut sc.col, item, e)?
+                self.place_slots(synthetic, v.ty, n, pi, &mut sc.col, true, item, e)?
             } else {
-                self.value_slots(v.ty, at, &caller, &mut sc.col, &mut sc.seen, item, e)?
+                self.value_slots(v.ty, at, &caller, &mut sc.col, &mut sc.seen, true, item, e)?
             };
             sc.args.push(a);
         }
-        let dest = self.value_slots(site.ty, Some(site.out), &caller, &mut sc.col, &mut sc.seen, item, e)?;
+        let dest = self.value_slots(site.ty, Some(site.out), &caller, &mut sc.col, &mut sc.seen, false, item, e)?;
         let (dest, rigid) = if reify.is_some() {
             let PNode::FnPtr(list, _) = self.node(dest.ty, e)? else { return self.refuse(Form::Malformed, e) };
             let kids = self.list(list, e)?;
@@ -1850,18 +1931,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             let rigid = if dest.at.count() == SlotCount::ZERO {
                 None
-            } else {
-                let first = self.reification_origins(kids, dest.at, &sc.col, e)?;
+            } else if let Some(first) = self.reification_origins(kids, dest.at, &sc.col, e)? {
                 // A fixed generic argument cannot depend on the pointer's
                 // binder. Two independent instantiations expose any path
                 // through that argument from one placeholder to another,
                 // even when the input and output share a bound variable.
                 let second = if early != 0 || sc.types.iter().any(|a| a.at.count() != SlotCount::ZERO) {
-                    Some(self.reification_origins(kids, dest.at, &sc.col, e)?)
+                    self.reification_origins(kids, dest.at, &sc.col, e)?
                 } else {
                     None
                 };
                 Some((first, second))
+            } else {
+                None
             };
             (Arg { ty: output, at: rest }, rigid)
         } else {
@@ -2721,7 +2803,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     parent: u32::MAX,
                     local: u32::MAX,
                 });
-                let Ok(a) = self.value_slots(TyD::of(ty), at, &caller, &mut sc.col, &mut sc.seen, owner, e) else {
+                let Ok(a) = self.value_slots(TyD::of(ty), at, &caller, &mut sc.col, &mut sc.seen, false, owner, e) else {
                     return Ok(false);
                 };
                 sc.types.push(a);
@@ -2731,13 +2813,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     At::Place(p) => Some(self.info(p)),
                     At::Const => None,
                 };
-                let Ok(a) = self.value_slots(v.ty, at, &caller, &mut sc.col, &mut sc.seen, owner, e) else {
+                let Ok(a) = self.value_slots(v.ty, at, &caller, &mut sc.col, &mut sc.seen, true, owner, e) else {
                     return Ok(false);
                 };
                 sc.args.push(a);
             }
             let dest_info = self.info(dest);
-            let Ok(dest_arg) = self.value_slots(dest_ty, Some(dest_info), &caller, &mut sc.col, &mut sc.seen, owner, e) else {
+            let Ok(dest_arg) = self.value_slots(dest_ty, Some(dest_info), &caller, &mut sc.col, &mut sc.seen, false, owner, e) else {
                 return Ok(false);
             };
             if self.call_body_rows(&mut sc, BodyMode::Captures, e)?.is_none() {
@@ -3417,7 +3499,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// A value's slots in `col`: a place's own origins when they are its type's slots, laid
     /// exactly; a constant's fresh. Refused by name where the flow's origins are not the slots.
 
-    fn value_slots(&mut self, ty: TyD, at: Option<PInfo>, caller: &BodyTypes<'_>, col: &mut ScratchVec<Origin, A>, seen: &mut Params<A>, item: ItemKey, e: ExprId) -> Result<Arg, Refusal> {
+    fn value_slots(&mut self, ty: TyD, at: Option<PInfo>, caller: &BodyTypes<'_>, col: &mut ScratchVec<Origin, A>, seen: &mut Params<A>, open_binders: bool, item: ItemKey, e: ExprId) -> Result<Arg, Refusal> {
         if ty.wrap.is_some() {
             return self.one_refuse(item, OneRuleWhy::Wrapped, e);
         }
@@ -3437,10 +3519,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let at = self.fresh_slots(col, n, item, e)?;
             return Ok(Arg { ty: ty.ty, at });
         };
-        self.place_slots(ty.ty, n, pi, col, item, e)
+        self.place_slots(ty.ty, ty, n, pi, col, open_binders, item, e)
     }
 
-    fn place_slots(&self, ty: PTy, n: u32, pi: PInfo, col: &mut ScratchVec<Origin, A>, item: ItemKey, e: ExprId) -> Result<Arg, Refusal> {
+    fn place_slots(&mut self, ty: PTy, slot_ty: TyD, n: u32, pi: PInfo, col: &mut ScratchVec<Origin, A>, open_binders: bool, item: ItemKey, e: ExprId) -> Result<Arg, Refusal> {
         if !pi.exact || pi.len != n {
             return self.one_refuse(item, OneRuleWhy::PositionsNotSlots { node: ty }, e);
         }
@@ -3449,7 +3531,35 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             return self.one_refuse(item, OneRuleWhy::Malformed { node: ty, why: MalformedWhy::ValueSlots, cause: None }, e);
         };
         let Ok(width) = usize::try_from(n) else { return self.refuse(Form::Bound, e) };
-        let origins = &self.origs[self.origin_range(pi.start, width, e)?];
+        let range = self.origin_range(pi.start, width, e)?;
+        // By-value and shared-ref call arguments open unpinned higher-ranked field binders
+        // just like `relate_read_by`, while invariant paths (`&mut`, `*mut`) and destinations stay rigid.
+        if open_binders && !self.field_binders.is_empty() && self.facts.fn_binders() {
+            let has_binder = self.origs[range.clone()]
+                .iter()
+                .any(|o| self.field_binders.binary_search(o).is_ok());
+            if has_binder {
+                let mut pinned = ScratchVec::new_in(self.alloc);
+                self.binder_pinned_slots(slot_ty, &mut pinned, e)?;
+                let mut instances = BTreeMap::new_in(self.alloc);
+                for k in 0..width {
+                    let o = self.origs[range.start + k];
+                    let is_pinned = pinned.get(k).copied().unwrap_or(true);
+                    if is_pinned && self.field_binders.binary_search(&o).is_ok() {
+                        instances.insert(o, o);
+                    }
+                }
+                for k in 0..width {
+                    let mut o = self.origs[range.start + k];
+                    if self.field_binders.binary_search(&o).is_ok() {
+                        o = *instances.entry(o).or_insert_with(|| self.b.origin(false));
+                    }
+                    col.push(o);
+                }
+                return Ok(Arg { ty, at });
+            }
+        }
+        let origins = &self.origs[range];
         col.extend_from_slice(origins);
         Ok(Arg { ty, at })
     }

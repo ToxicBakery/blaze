@@ -4407,6 +4407,10 @@ mod tests {
             crate::world::World::const_value(self.inner, seal, item)
         }
 
+        fn const_bits(&self, seal: Seal, item: ItemKey) -> Fetch<Option<u128>> {
+            crate::world::World::const_bits(self.inner, seal, item)
+        }
+
         fn opaque_hidden(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {
             crate::world::World::opaque_hidden(self.inner, seal, item)
         }

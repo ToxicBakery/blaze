@@ -1333,3 +1333,100 @@ fn mut_empty_slice_index_is_promoted_and_non_empty_is_not() {
         assert!(c.promoted.is_empty(), "`&mut [side_effect(); 0][..]` must NOT be promoted: {:?}", c.promoted);
     }
 }
+
+/// RFC 1414 unary constant promotion:
+/// - Positive: `&[0.5_f64, -1.0]`, `&[-1_i32]`, and `&[!0_u32]` promote to `'static`.
+/// - Negative: `&[-CONST_I32]` (may overflow on `i32::MIN`) and `&[-local]` do not promote.
+#[test]
+fn unary_neg_and_not_constant_promotion() {
+    use crate::body::{Expr, IntSuffix, UnOp};
+    use crate::ids::{FloatTy, IntTy};
+
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, Default::default(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let copy = fx.tr("Copy", 1, Default::default(), &[]);
+    fx.lang(LangItem::Copy, copy);
+    let freeze = fx.tr("Freeze", 1, Default::default(), &[]);
+    fx.auto(freeze);
+    fx.lang(LangItem::Freeze, freeze);
+    let f64_ = fx.ty(PNode::Float(FloatTy::F64));
+    let i32_ = fx.ty(PNode::Int(IntTy::I32));
+    let u32_ = fx.ty(PNode::Uint(UintTy::U32));
+    let slice_f64 = fx.r(Mutbl::Not, fx.ty(PNode::Slice(f64_)));
+    let slice_i32 = fx.r(Mutbl::Not, fx.ty(PNode::Slice(i32_)));
+    let slice_u32 = fx.r(Mutbl::Not, fx.ty(PNode::Slice(u32_)));
+    fx.konst("CONST_I32", i32_);
+    let f_f64 = fx.func("f_f64", 0, &[], slice_f64, Default::default());
+    let f_i32 = fx.func("f_i32", 0, &[], slice_i32, Default::default());
+    let f_u32 = fx.func("f_u32", 0, &[], slice_u32, Default::default());
+    let f_local = fx.func("f_local", 0, &[f64_], slice_f64, Default::default());
+    fx.finish();
+
+    // Positive 1: `&[0.5_f64, -1.0]` promotes.
+    {
+        let mut bb = Bb::new();
+        let a = bb.float(Some(FloatTy::F64));
+        let b = bb.float(None);
+        let neg_b = bb.e(Expr::Unary { op: UnOp::Neg, operand: b });
+        let arr = bb.array(&[a, neg_b]);
+        let r = bb.borrow(Mutbl::Not, arr);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_f64, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(&c.promoted[..], &[r][..], "`&[0.5_f64, -1.0]` must promote: {:?}", c.promoted);
+    }
+
+    // Positive 2: `&[-1_i32]` promotes.
+    {
+        let mut bb = Bb::new();
+        let one = bb.int(Some(IntSuffix::Int(IntTy::I32)));
+        let neg_one = bb.e(Expr::Unary { op: UnOp::Neg, operand: one });
+        let arr = bb.array(&[neg_one]);
+        let r = bb.borrow(Mutbl::Not, arr);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_i32, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(&c.promoted[..], &[r][..], "`&[-1_i32]` must promote: {:?}", c.promoted);
+    }
+
+    // Positive 3: `&[!0_u32]` promotes.
+    {
+        let mut bb = Bb::new();
+        let zero = bb.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let not_zero = bb.e(Expr::Unary { op: UnOp::Not, operand: zero });
+        let arr = bb.array(&[not_zero]);
+        let r = bb.borrow(Mutbl::Not, arr);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_u32, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(&c.promoted[..], &[r][..], "`&[!0_u32]` must promote: {:?}", c.promoted);
+    }
+
+    // Negative 1: `&[-CONST_I32]` does not promote (negation of arbitrary `i32` may overflow).
+    {
+        let mut bb = Bb::new();
+        let k = bb.path(&["CONST_I32"]);
+        let neg_k = bb.e(Expr::Unary { op: UnOp::Neg, operand: k });
+        let arr = bb.array(&[neg_k]);
+        let r = bb.borrow(Mutbl::Not, arr);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_i32, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert!(c.promoted.is_empty(), "`&[-CONST_I32]` must not promote: {:?}", c.promoted);
+    }
+
+    // Negative 2: `&[-local]` does not promote.
+    {
+        let mut bb = Bb::new();
+        let p = bb.param("local");
+        let l = bb.local(p);
+        let neg_l = bb.e(Expr::Unary { op: UnOp::Neg, operand: l });
+        let arr = bb.array(&[neg_l]);
+        let r = bb.borrow(Mutbl::Not, arr);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_local, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert!(c.promoted.is_empty(), "`&[-local]` must not promote: {:?}", c.promoted);
+    }
+}

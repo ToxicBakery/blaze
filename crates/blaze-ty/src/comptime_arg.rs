@@ -112,24 +112,28 @@ impl<'a> LinearConstExpr<'a> {
         let mut out = Self::constant(offset, *self.terms.allocator());
         let (mut left, mut right) = (self.terms(), rhs.terms());
         loop {
-            let (param, a, b) = match (left, right) {
-                ([], []) => break,
-                ([x, xs @ ..], [y, ys @ ..]) if x.param == y.param => {
-                    left = xs;
-                    right = ys;
-                    (x.param, x.coeff, y.coeff)
-                }
-                ([x, xs @ ..], [y, ..]) if x.param < y.param => {
+            let (param, a, b) = match (left.split_first(), right.split_first()) {
+                (None, None) => break,
+                (Some((x, xs)), None) => {
                     left = xs;
                     (x.param, x.coeff, 0)
                 }
-                (_, [y, ys @ ..]) => {
+                (None, Some((y, ys))) => {
                     right = ys;
                     (y.param, 0, y.coeff)
                 }
-                ([x, xs @ ..], []) => {
-                    left = xs;
-                    (x.param, x.coeff, 0)
+                (Some((x, xs)), Some((y, ys))) => {
+                    if x.param == y.param {
+                        left = xs;
+                        right = ys;
+                        (x.param, x.coeff, y.coeff)
+                    } else if x.param < y.param {
+                        left = xs;
+                        (x.param, x.coeff, 0)
+                    } else {
+                        right = ys;
+                        (y.param, 0, y.coeff)
+                    }
                 }
             };
             out.push(param, combine(a, b).ok_or(LinearConstError::Overflow)?)?;

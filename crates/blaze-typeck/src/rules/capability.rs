@@ -37,7 +37,7 @@ use crate::world::{AdtKind, PClause, Reads, TypeAttrs, World};
 /// Maximum nesting depth for transitive capability field walks (Rule 18).
 const MAX_WALK_DEPTH: usize = 32;
 /// Maximum visit steps per `walk_pty` call (Rule 18: bounds DAG/generic fan-out).
-const MAX_WALK_STEPS: usize = 4096;
+const MAX_WALK_STEPS: usize = 32_768;
 /// Maximum supertrait resolution steps when checking whether a trait bound implies a capability
 /// trait (Rule 18: bounds cyclic or deep trait hierarchies).
 const MAX_SUPERTRAIT_STEPS: usize = 128;
@@ -756,6 +756,8 @@ struct SubstNode<'t> {
     caller_types: PTys<'t>,
     args: &'t [PTy],
     parent: Option<usize>,
+    used_params: u64,
+    skipped_at_entry: usize,
 }
 
 enum WalkStep<'t> {
@@ -769,7 +771,14 @@ enum WalkStep<'t> {
     },
     PushField(Name),
     PopField,
-    PopVisited { adt: ItemKey, monomorphic: bool, skipped_at_entry: usize },
+    PopVisited {
+        adt: ItemKey,
+        monomorphic: bool,
+        skipped_at_entry: usize,
+        depth: usize,
+        borrowed: bool,
+        via_adt: Option<ItemKey>,
+    },
 }
 
 fn walk_pty<'a, 't, W: World>(
@@ -806,11 +815,39 @@ fn walk_pty<'a, 't, W: World>(
             WalkStep::PopField => {
                 let _ = path_buf.pop();
             }
-            WalkStep::PopVisited { adt, monomorphic, skipped_at_entry } => {
+            WalkStep::PopVisited { adt, monomorphic, skipped_at_entry, depth, borrowed, via_adt } => {
                 visited.remove(&adt);
-                let _ = substs.pop();
+                let popped = substs.pop();
                 if monomorphic && hit.is_none() && skipped == skipped_at_entry && reads.first_hole().is_none() {
                     clean_mono.insert(adt);
+                }
+                // Walk only generic arguments not already visited through this ADT's fields
+                // (avoids 2^d re-traversal through nested generic wrappers while staying sound for
+                // phantom or opaque-field arguments).
+                if hit.is_none() {
+                    if let Some(node) = popped {
+                        let next_via = via_adt.or(Some(adt));
+                        let mut unused = 0usize;
+                        for (ix, _) in node.args.iter().enumerate() {
+                            if ix >= 64 || (node.used_params & (1u64 << ix)) == 0 {
+                                unused += 1;
+                            }
+                        }
+                        remaining = remaining.checked_sub(unused).ok_or(CheckError::Limit(Limit::Steps))?;
+                        for (ix, &arg_ty) in node.args.iter().enumerate().rev() {
+                            if ix < 64 && (node.used_params & (1u64 << ix)) != 0 {
+                                continue;
+                            }
+                            with alloc = alloc { work.try_push(WalkStep::Visit {
+                                types: node.caller_types,
+                                ty: arg_ty,
+                                subst: node.parent,
+                                depth: depth + 1,
+                                borrowed,
+                                via_adt: next_via,
+                            }) }.map_err(|r| table_alloc(r.why))?;
+                        }
+                    }
                 }
             }
             WalkStep::Visit { types, ty, subst, depth, borrowed, via_adt } => {
@@ -823,7 +860,7 @@ fn walk_pty<'a, 't, W: World>(
                 match node {
                     PNode::Param(ix) => {
                         if let Some(s_idx) = subst {
-                            let s = substs.get(s_idx).ok_or(CheckError::Limit(Limit::Frames))?;
+                            let s = substs.get_mut(s_idx).ok_or(CheckError::Limit(Limit::Frames))?;
                             let arg_ix = crate::u32_to_usize(ix);
                             let Some(&arg_ty) = s.args.get(arg_ix) else {
                                 return Err(CheckError::Malformed(crate::Malformed::Param {
@@ -832,12 +869,21 @@ fn walk_pty<'a, 't, W: World>(
                                     site: crate::ParamSite::PortableSubstitution { root: root_ty, node: ty },
                                 }).into());
                             };
+                            if ix < 64 {
+                                let bit = 1u64 << ix;
+                                if (s.used_params & bit) != 0 && skipped == s.skipped_at_entry {
+                                    continue;
+                                }
+                                s.used_params |= bit;
+                            }
+                            let caller_types = s.caller_types;
+                            let parent = s.parent;
                             remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
                             with alloc = alloc { work.try_push(WalkStep::Visit {
-                                types: s.caller_types,
+                                types: caller_types,
                                 ty: arg_ty,
-                                subst: s.parent,
-                                depth: depth + 1,
+                                subst: parent,
+                                depth,
                                 borrowed,
                                 via_adt,
                             }) }.map_err(|r| table_alloc(r.why))?;
@@ -916,39 +962,53 @@ fn walk_pty<'a, 't, W: World>(
                             break;
                         }
                         let arg_slice = types.list(args_list)?;
-                        remaining = remaining.checked_sub(arg_slice.len()).ok_or(CheckError::Limit(Limit::Steps))?;
                         let next_via = via_adt.or(Some(inner_adt));
-                        // 2. Queued first (runs after field walk): scan generic type arguments
-                        //    directly for opaque/external wrappers whose bodies aren't populated
-                        //    in `world` or hold `PhantomData<T>` (`Option<T>`, `Result<T, E>`,
-                        //    `Box<T>`, `Vec<T>`).
-                        for &arg_ty in arg_slice.iter().rev() {
-                            with alloc = alloc { work.try_push(WalkStep::Visit {
-                                types,
-                                ty: arg_ty,
-                                subst,
-                                depth: depth + 1,
-                                borrowed,
-                                via_adt: next_via,
-                            }) }.map_err(|r| table_alloc(r.why))?;
-                        }
-                        // 1. Queued last (runs first): inspect inner ADT's fields with generic
-                        //    arguments substituted so `Wrap<T>` reports full nested field paths.
                         let monomorphic = arg_slice.is_empty();
                         if visited.contains(&inner_adt) {
                             skipped += 1;
+                            remaining = remaining.checked_sub(arg_slice.len()).ok_or(CheckError::Limit(Limit::Steps))?;
+                            for &arg_ty in arg_slice.iter().rev() {
+                                with alloc = alloc { work.try_push(WalkStep::Visit {
+                                    types,
+                                    ty: arg_ty,
+                                    subst,
+                                    depth: depth + 1,
+                                    borrowed,
+                                    via_adt: next_via,
+                                }) }.map_err(|r| table_alloc(r.why))?;
+                            }
                         } else if !monomorphic || !clean_mono.contains(&inner_adt) {
                             let Some(inner_def) = reads.adt(inner_adt)? else {
                                 skipped += 1;
+                                remaining = remaining.checked_sub(arg_slice.len()).ok_or(CheckError::Limit(Limit::Steps))?;
+                                for &arg_ty in arg_slice.iter().rev() {
+                                    with alloc = alloc { work.try_push(WalkStep::Visit {
+                                        types,
+                                        ty: arg_ty,
+                                        subst,
+                                        depth: depth + 1,
+                                        borrowed,
+                                        via_adt: next_via,
+                                    }) }.map_err(|r| table_alloc(r.why))?;
+                                }
                                 continue;
                             };
                             visited.insert(inner_adt);
                             let next_subst = substs.len();
-                            with alloc = alloc { substs.try_push(SubstNode { caller_types: types, args: arg_slice, parent: subst }) }.map_err(|r| table_alloc(r.why))?;
+                            with alloc = alloc { substs.try_push(SubstNode {
+                                caller_types: types,
+                                args: arg_slice,
+                                parent: subst,
+                                used_params: 0,
+                                skipped_at_entry: skipped,
+                            }) }.map_err(|r| table_alloc(r.why))?;
                             with alloc = alloc { work.try_push(WalkStep::PopVisited {
                                 adt: inner_adt,
                                 monomorphic,
                                 skipped_at_entry: skipped,
+                                depth,
+                                borrowed,
+                                via_adt,
                             }) }.map_err(|r| table_alloc(r.why))?;
                             for variant in inner_def.variants.iter().rev() {
                                 let fields = variant_fields(inner_def.fields, variant.fields)?;
@@ -1539,6 +1599,9 @@ mod tests {
         }
         fn const_value(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<Option<u64>> {
             self.inner.const_value(seal, item)
+        }
+        fn const_bits(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<Option<u128>> {
+            self.inner.const_bits(seal, item)
         }
         fn opaque_hidden(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<Option<crate::world::Hidden<'_>>> {
             self.inner.opaque_hidden(seal, item)

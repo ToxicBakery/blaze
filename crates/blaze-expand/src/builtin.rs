@@ -866,9 +866,9 @@ fn cfg_select(
         } else if chosen.is_some() {
             // The remaining arms still have to parse. Ignore feature gates and
             // atom values here so they add no dependencies to the expansion.
-            if let Err(error) = crate::cfg::cfg_predicate_with_version_hook(
+            if let Err(error) = crate::cfg::cfg_predicate_with_version_hook::<ExpandError>(
                 input, start..arrow, TrailingComma::Deny, true, out.alloc,
-                &mut |_, _, _| Ok(false), &mut || {},
+                &mut |_, _, _| Result::<bool, ExpandError>::Ok(false), &mut || {},
             ) {
                 return refuse_predicate(out, error);
             }

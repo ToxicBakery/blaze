@@ -71,9 +71,10 @@ impl Variant {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum ParamKind {
     Lifetime,
-    /// A type parameter and its bounds, if it writes any.
+    /// A type parameter, its bounds, and whether it carries `#[blaze::linear]`.
     Type {
         bounds: Option<Range<usize>>,
+        linear: bool,
     },
     /// A const parameter and its type.
     Const {
@@ -343,7 +344,8 @@ impl Reader<'_, '_> {
             Param { decl, name: named(SyntaxKind::LIFETIME)?, kind: ParamKind::Lifetime }
         } else if kind == SyntaxKind::TYPE_PARAM {
             let bounds = t.child(node, SyntaxKind::TYPE_BOUND_LIST).map(|c| t.range(c)).filter(|r| !r.is_empty());
-            Param { decl, name: named(SyntaxKind::NAME)?, kind: ParamKind::Type { bounds } }
+            let linear = t.children(node).any(|c| t.kind(c) == SyntaxKind::ATTR && self.is_blaze_attr(c, "linear"));
+            Param { decl, name: named(SyntaxKind::NAME)?, kind: ParamKind::Type { bounds, linear } }
         } else {
             let ty = self.other_child(node, &[SyntaxKind::ATTR, SyntaxKind::NAME, SyntaxKind::CONST_ARG]).ok_or(NotAnAdt::Malformed)?;
             Param { decl, name: named(SyntaxKind::NAME)?, kind: ParamKind::Const { ty: t.range(ty) } }

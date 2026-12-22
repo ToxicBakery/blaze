@@ -3824,18 +3824,20 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// must still agree, e.g. the input and output of `for<'a> fn(&'a T) -> &'a T`.
     /// A mutable borrow uses `relate_by` directly so a write through the reference
     /// is checked against the rigid storage type too.
-    fn relate_read_by(&mut self, src: u32, dst: u32, vs: &[Variance], e: ExprId) -> Result<(), Refusal> {
+    fn relate_read_by(&mut self, src: u32, dst: u32, vs: &[Variance], ty: TyD, e: ExprId) -> Result<(), Refusal> {
         if self.field_binders.is_empty() || !self.facts.fn_binders() {
             return self.relate_by(src, dst, vs, e);
         }
         let source = self.origin_range(src, vs.len(), e)?;
         let target = self.origin_range(dst, vs.len(), e)?;
+        let mut pinned = ScratchVec::new_in(self.alloc);
+        self.binder_pinned_slots(ty, &mut pinned, e)?;
         let mut instances = BTreeMap::new_in(self.alloc);
-        // An invariant path (e.g. a raw mutable address) can write back.
-        // Pin the entire variable, even if another occurrence is covariant.
+        // Pin binder variables only when an invariant path encloses the binder.
         for (k, &v) in vs.iter().enumerate() {
             let o = self.origs[source.start + k];
-            if v == Variance::In && self.field_binders.binary_search(&o).is_ok() {
+            let is_pinned = pinned.get(k).copied().unwrap_or(v == Variance::In);
+            if is_pinned && self.field_binders.binary_search(&o).is_ok() {
                 instances.insert(o, o);
             }
         }
@@ -3990,7 +3992,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 if vs.len() != crate::index32(s.len) {
                     return this.refuse(Form::Malformed, e);
                 }
-                this.relate_read_by(s.start, d.start, vs, e)
+                this.relate_read_by(s.start, d.start, vs, dst_ty, e)
             });
         }
         // An `async fn`'s outer body returns its root async block into `Local(0)`'s single
@@ -4847,13 +4849,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 // `out`'s own object lifetime, live for the whole body (tempo class B, E0499).
                 let object = pty.wrap.is_none() && matches!(self.node(pty.ty, e)?, PNode::Dynamic(_));
                 if object {
-                    // In the slot grain (grain.rs) only the FIRST slot is the object lifetime;
-                    // the rest are its predicates' (`dyn Tr<'a> + 'p`'s `'a`), which unsizing
-                    // keeps equal (`dyn Tr<'a> + 'p: Unsize<dyn Tr<'a> + 'q>`, never another
-                    // `'a`): related both ways. In the positions' grain the one position is
-                    // the object lifetime (or stands for more and is related one way, as before).
+                    // In the slot grain, slot 0 is the object lifetime and later slots are
+                    // predicate regions. On a shared reborrow, open unpinned field binder
+                    // placeholders as in `relate_read_by`; keep mutable borrows rigid.
+                    let open_binders = kind == BorrowKind::Shared
+                        && !self.field_binders.is_empty()
+                        && self.facts.fn_binders();
+                    let mut instances = BTreeMap::new_in(self.alloc);
                     for k in 0..pi.len {
-                        let (a, b) = (self.origs[crate::index32(pi.start + k)], self.origs[crate::index32(ti.start + 1 + k)]);
+                        let mut a = self.origs[crate::index32(pi.start + k)];
+                        if open_binders && self.field_binders.binary_search(&a).is_ok() {
+                            a = *instances.entry(a).or_insert_with(|| self.b.origin(false));
+                        }
+                        let b = self.origs[crate::index32(ti.start + 1 + k)];
                         self.b.subset(a, b);
                         if <R::Grain as grain::Grain>::SLOTS && k > 0 {
                             self.b.subset(b, a);
@@ -4873,7 +4881,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             }
                             this.relate_by(pi.start, ti.start + 1, vs, e)
                         } else {
-                            this.relate_read_by(pi.start, ti.start + 1, vs, e)
+                            this.relate_read_by(pi.start, ti.start + 1, vs, pty, e)
                         }
                     })?;
                 }
@@ -10048,7 +10056,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 if vs.len() != crate::index32(n) {
                     return this.refuse(Form::Malformed, e);
                 }
-                this.relate_read_by(s.start, start, vs, e)
+                this.relate_read_by(s.start, start, vs, dst_ty, e)
             });
         }
         if s.len.saturating_add(n) > 2 {

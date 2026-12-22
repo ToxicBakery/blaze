@@ -1268,7 +1268,16 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
         // initializer to discover its identity while checking its own body.
         Ok(self.store.fns.get(&item).and_then(|head| head.front_function().const_()))
     }
-    fn const_value(&self, _: Seal, item: ItemKey) -> Fetch<Option<u64>> {
+    fn const_value(&self, seal: Seal, item: ItemKey) -> Fetch<Option<u64>> {
+        match self.const_bits(seal, item)? {
+            Some(bits) => match u64::try_from(bits) {
+                Ok(value) => Ok(Some(value)),
+                Err(_) => Ok(None),
+            },
+            None => Ok(None),
+        }
+    }
+    fn const_bits(&self, _: Seal, item: ItemKey) -> Fetch<Option<u128>> {
         let key = if let Some(key) = self.keys.library_in(self.names, item) {
             key
         } else if let Some(Origin::Member { kind: MemberKind::Const, .. }) = self.keys.origin(item) {
@@ -1284,12 +1293,9 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
             return self.gap(Gap::BodyRecord(tc::Question::Const(item)));
         };
         // Match domains use the scalar's own-width bit pattern, including
-        // signed values. Wider values remain intact in Maps for consteval.
+        // signed values and 128-bit values.
         match self.store.maps.const_bits(key) {
-            Some(bits) => match u64::try_from(bits) {
-                Ok(value) => Ok(Some(value)),
-                Err(_) => Ok(None),
-            },
+            Some(bits) => Ok(Some(bits)),
             None => self.fill(Fill::ConstValue(key)),
         }
     }

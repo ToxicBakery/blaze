@@ -83,11 +83,11 @@ fn generic_params_are_the_parsers() {
     assert_eq!(adt.params()[0].kind, ParamKind::Lifetime);
     assert_eq!(text(&item, adt.params()[0].decl.clone()), "' a : ' b");
     assert_eq!(text(&item, adt.params()[0].name.clone()), "' a");
-    let ParamKind::Type { bounds: Some(bounds) } = adt.params()[1].kind.clone() else { panic!("T has bounds") };
+    let ParamKind::Type { bounds: Some(bounds), linear: false } = adt.params()[1].kind.clone() else { panic!("T has bounds") };
     assert_eq!(text(&item, bounds), "Clone + Tr < A , B >");
     let ParamKind::Const { ty } = adt.params()[2].kind.clone() else { panic!("N is a const parameter") };
     assert_eq!(text(&item, ty), "usize");
-    assert_eq!(adt.params()[3].kind, ParamKind::Type { bounds: None });
+    assert_eq!(adt.params()[3].kind, ParamKind::Type { bounds: None, linear: false });
     // The negative twin: a default with no type is refused naming the parameter.
     let missing = tokens("struct S<T = > { t: T }");
     match adt::read(&missing, alloc()) {

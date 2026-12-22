@@ -178,6 +178,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             self.ty.assume(goal)?;
         }
+        let consts = self.reads.const_params(owner)?;
+        for &(index, ty) in consts.params {
+            let ct = self.mk(TyView::ConstParam(index))?;
+            let ty = self.lower(consts.types, ty, Lower::Assumed, Cause::Body)?;
+            self.ty.assume_const_param(ct, ty)?;
+        }
         let (inputs, output, rust_call) = match (self.body.types.param_default(), self.reads.fn_sig(owner)?) {
             // Defaults have the item's generic environment, but no value parameters.
             // An input type is assumed here, never a return-position opaque to define.
@@ -527,14 +533,27 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         use blaze_hash::{HashMap, HashSet};
         use blaze_ty::union_ty::UnionError;
 
-        let mut batches = HashMap::new_in(self.alloc);
-        let mut order = blaze_own::Vec::new_in(self.alloc);
+        let mut batches: HashMap<
+            crate::TyList,
+            (
+                blaze_own::Vec<(ExprId, Ty, Ty), Alloc<'a>>,
+                Option<blaze_own::Vec<Result<Option<crate::AdjustKind>, UnionError>, Alloc<'a>>>,
+            ),
+            Alloc<'a>,
+        > = HashMap::new_in(self.alloc);
+        let mut order: blaze_own::Vec<(crate::TyList, usize, Ty, At, usize), Alloc<'a>> =
+            blaze_own::Vec::new_in(self.alloc);
         for i in 0..self.deferred.try_obs.len() {
             let &(_, args, cause, site) = self.deferred.try_obs.get(i).ok_or(CheckError::Limit(Limit::Table))?;
             let Some(pending) = site else { continue };
             let Some((members, dst, src)) = self.try_error_types(pending, args)? else { continue };
             let (sites, _) = batches.try_get_or_insert_with(&members, |&key| {
-                (key, (blaze_own::Vec::new_in(self.alloc), None))
+                let empty_sites: blaze_own::Vec<(ExprId, Ty, Ty), Alloc<'a>> =
+                    blaze_own::Vec::new_in(self.alloc);
+                let no_results: Option<
+                    blaze_own::Vec<Result<Option<crate::AdjustKind>, UnionError>, Alloc<'a>>,
+                > = None;
+                (key, (empty_sites, no_results))
             }).map_err(table_alloc)?;
             let ok = self.checked_expr_ty(pending.expr)?;
             order.try_push((members, sites.len(), dst, At::of(cause), i)).map_err(|r| table_alloc(r.why))?;
@@ -543,7 +562,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if order.is_empty() {
             return Ok(());
         }
-        let mut unsatisfied = HashSet::new_in(self.alloc);
+        let mut unsatisfied: HashSet<At, Alloc<'a>> = HashSet::new_in(self.alloc);
         for diag in self.diags.iter().filter(|diag| diag.code == DiagCode::Unsatisfied) {
             unsatisfied.try_get_or_insert_with(&diag.at, |&at| at).map_err(table_alloc)?;
         }

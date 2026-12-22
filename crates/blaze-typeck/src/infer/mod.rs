@@ -2985,6 +2985,21 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         Ok(())
     }
 
+    fn assume_const_param(&mut self, ct: Ty, ty: Ty) -> Result<(), CheckError> {
+        let ct_node = self
+            .seen()
+            .node(ct.0)
+            .as_const()
+            .ok_or(CheckError::Malformed(crate::error::Malformed::Sort { node: ct.0 }))?;
+        let pred = Pred::ConstArgHasType {
+            ct: STy(ct_node.node().bits()),
+            ty: STy(self.bty(ty).node().bits()),
+        };
+        self.env_clauses.push(Clause { pred, bound: 0 });
+        self.env = None;
+        Ok(())
+    }
+
     fn select_writeback_impl<W: World>(
         &mut self,
         reads: &mut Reads<'_, '_, W>,
