@@ -718,7 +718,9 @@ impl EvalMem {
         };
         let id = self.allocate(bytes.len(), ByteState::Init, true, align, view.head.ptr_bits, alloc)?.0;
         // Publish before visiting edges. Cycles and long chains consume no host stack.
-        let buf = self.bufs.as_mut_slice().get_mut(crate::index(id)).ok_or(EvalOutcome::OutOfBounds)?;
+        let Some(buf) = self.bufs.get_mut_at(crate::index(id)) else {
+            return Err(EvalOutcome::OutOfBounds);
+        };
         buf.bytes.as_mut_slice().copy_from_slice(bytes);
         buf.is_static_data = true;
         with alloc = alloc {
@@ -878,7 +880,9 @@ impl EvalMem {
             SimVal::Ptr { .. } | SimVal::Scalar(_) => return Err(EvalOutcome::EvalFailed("invalid scalar store width")),
         };
         self.record_writes(range.len())?;
-        let buf = self.bufs.as_mut_slice().get_mut(crate::index(id)).ok_or(EvalOutcome::OutOfBounds)?;
+        let Some(buf) = self.bufs.get_mut_at(crate::index(id)) else {
+            return Err(EvalOutcome::OutOfBounds);
+        };
         buf.bytes.as_mut_slice().get_mut(range.clone()).ok_or(EvalOutcome::OutOfBounds)?
             .copy_from_slice(bytes.get(..range.len()).ok_or(EvalOutcome::OutOfBounds)?);
         let state = if value == SimVal::Uninit { ByteState::Uninit } else { ByteState::Init };
@@ -921,7 +925,9 @@ impl EvalMem {
             let byte = *source.bytes.get(j).ok_or(EvalOutcome::OutOfBounds)?;
             let state = *source.states.get(j).ok_or(EvalOutcome::OutOfBounds)?;
             let provenance = *source.provenance.get(j).ok_or(EvalOutcome::OutOfBounds)?;
-            let dest = self.bufs.as_mut_slice().get_mut(crate::index(dst)).ok_or(EvalOutcome::OutOfBounds)?;
+            let Some(dest) = self.bufs.get_mut_at(crate::index(dst)) else {
+                return Err(EvalOutcome::OutOfBounds);
+            };
             let j = to.start + i;
             *dest.bytes.as_mut_slice().get_mut(j).ok_or(EvalOutcome::OutOfBounds)? = byte;
             *dest.states.as_mut_slice().get_mut(j).ok_or(EvalOutcome::OutOfBounds)? = state;

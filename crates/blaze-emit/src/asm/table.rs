@@ -156,6 +156,8 @@ const ROWS: &[Row] = &[
     Row { mnemonic: "str", encode: |o| single_mem(o, false) },
     Row { mnemonic: "ldr", encode: |o| single_mem(o, true) },
     // Exclusive accesses: size 001000 0 L pair Rs ordered Rt2 Rn Rt.
+    Row { mnemonic: "ldar", encode: load_acquire },
+    Row { mnemonic: "stlr", encode: store_release },
     Row { mnemonic: "ldxr", encode: |o| load_exclusive(o, false) },  // L=1 pair=0 Rs=31 ordered=0 Rt2=31
     Row { mnemonic: "ldaxr", encode: |o| load_exclusive(o, true) },  // L=1 pair=0 Rs=31 ordered=1 Rt2=31
     Row { mnemonic: "stxr", encode: |o| store_exclusive(o, false) }, // L=0 pair=0 ordered=0 Rt2=31
@@ -779,6 +781,16 @@ fn arithmetic_imm(ops: &Ops<'_>, encode: fn(Reg, Reg, u32, bool) -> u32) -> Fit 
         return Fit::Bad { why: "an unshifted arithmetic immediate outside 0..=4095", at: 2 };
     }
     Fit::Word(enc::sf(wide, encode(rd, rn, imm.truncate_to::<u32>(), false)))
+}
+
+fn load_acquire(ops: &Ops<'_>) -> Fit {
+    let [Arg::Gpr { reg, wide, sp: false }, Arg::Addr { base, off: 0, pre: false }] = *ops.args() else { return Fit::No };
+    Fit::Word(enc::ldar(if wide { Size::X } else { Size::W }, reg, base))
+}
+
+fn store_release(ops: &Ops<'_>) -> Fit {
+    let [Arg::Gpr { reg, wide, sp: false }, Arg::Addr { base, off: 0, pre: false }] = *ops.args() else { return Fit::No };
+    Fit::Word(enc::stlr(if wide { Size::X } else { Size::W }, reg, base))
 }
 
 fn load_exclusive(ops: &Ops<'_>, acquire: bool) -> Fit {

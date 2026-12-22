@@ -6999,6 +6999,27 @@ pub(super) fn emit_tls_addr_raw(
     emit_got_load_addr_raw(mfunc, desc_v, desc_t);
 
     let root_raw = tls_load_word(mfunc, AddrMode::BaseOff { base: MReg::V(desc_v), off: blaze_code::tls::DESC_ROOT });
+    let idx_v = mfunc.alloc_vreg(VRegClass::Gpr64);
+    emit_got_load_addr_raw(mfunc, idx_v, idx_t);
+
+    let root_slot = MReg::V(mfunc.alloc_vreg(VRegClass::Gpr64));
+    let chk_len_blk = alloc_block(mfunc, false);
+    let load_slot_blk = alloc_block(mfunc, false);
+    let fast_ok_blk = alloc_block(mfunc, false);
+    let slow_blk = alloc_block(mfunc, true);
+    let join_blk = alloc_block(mfunc, false);
+
+    // On Linux, DESC.root == 0 disables the static PT_TLS slot (ELF shared libraries use pthread_getspecific).
+    if os == Os::Linux {
+        let has_root_blk = alloc_block(mfunc, false);
+        let no_root_blk = alloc_block(mfunc, true);
+        mfunc.push_inst(MOp::Cbz { rt: root_raw, target: no_root_blk, wide: true }, MInstFlags::TERMINATOR);
+        finish_and_begin(mfunc, cur_blk, has_root_blk, no_root_blk);
+        let zero_root = MReg::V(mfunc.alloc_vreg(VRegClass::Gpr64));
+        mfunc.push_inst(MOp::MovImm { dst: zero_root, imm: 0, wide: true }, MInstFlags::REMATERIALIZABLE);
+        mfunc.push_parallel_copy(&[(root_slot, zero_root)], MInstFlags::NONE);
+        finish_and_begin(mfunc, cur_blk, slow_blk, has_root_blk);
+    }
     let root_off = tls_mask_word(mfunc, root_raw, !blaze_code::tls::ROOT_OWN);
     mfunc.push_inst(
         MOp::RawWord {
@@ -7017,18 +7038,16 @@ pub(super) fn emit_tls_addr_raw(
     mfunc.push_inst(MOp::Mov { dst: tp_raw, src: MReg::p(PReg::X16), wide: true }, MInstFlags::PINNED);
     let tp_base = if os == Os::MacOs { tls_mask_word(mfunc, tp_raw, !7u64) } else { tp_raw };
 
-    let root_slot = MReg::V(mfunc.alloc_vreg(VRegClass::Gpr64));
-    let add = scalar_add_sub_op(root_slot, (tp_base, root_off), None, true, false, false);
-    mfunc.push_inst(add, MInstFlags::NONE);
+    if os == Os::Linux {
+        let computed_root = MReg::V(mfunc.alloc_vreg(VRegClass::Gpr64));
+        let add = scalar_add_sub_op(computed_root, (tp_base, root_off), None, true, false, false);
+        mfunc.push_inst(add, MInstFlags::NONE);
+        mfunc.push_parallel_copy(&[(root_slot, computed_root)], MInstFlags::NONE);
+    } else {
+        let add = scalar_add_sub_op(root_slot, (tp_base, root_off), None, true, false, false);
+        mfunc.push_inst(add, MInstFlags::NONE);
+    }
     let table = tls_load_word(mfunc, AddrMode::BaseOff { base: root_slot, off: 0 });
-    let idx_v = mfunc.alloc_vreg(VRegClass::Gpr64);
-    emit_got_load_addr_raw(mfunc, idx_v, idx_t);
-
-    let chk_len_blk = alloc_block(mfunc, false);
-    let load_slot_blk = alloc_block(mfunc, false);
-    let fast_ok_blk = alloc_block(mfunc, false);
-    let slow_blk = alloc_block(mfunc, true);
-    let join_blk = alloc_block(mfunc, false);
 
     mfunc.push_inst(MOp::Cbz { rt: table, target: slow_blk, wide: true }, MInstFlags::TERMINATOR);
     finish_and_begin(mfunc, cur_blk, chk_len_blk, chk_len_blk);

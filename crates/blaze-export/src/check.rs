@@ -7,7 +7,9 @@
 use core::fmt;
 
 use crate::bytes::{rd_be32, rd_be64, rd_u16, rd_u32, rd_u64};
-use crate::elf::{DT_FLAGS_1, DT_RELAENT, DT_SYMENT, DT_SYMTAB};
+use crate::elf::{
+    DT_FLAGS_1, DT_RELAENT, DT_SYMENT, DT_SYMTAB, DT_VERNEED, DT_VERNEEDNUM, DT_VERSYM,
+};
 use crate::input::ElfLinkMode;
 use crate::sign;
 
@@ -804,6 +806,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
     let (mut strtab, mut strsz, mut symtab, mut syment, mut hash, mut gnu_hash) = (None, None, None, None, None, None);
     let (mut jmprel, mut pltrelsz, mut pltrel) = (None, None, None);
     let (mut init_array, mut init_arraysz) = (None, None);
+    let (mut versym, mut verneed, mut verneednum) = (None, None, None);
     let mut flags_1 = None;
     let mut needed = 0u32;
     let mut k = 0u64;
@@ -831,8 +834,11 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
             25 => init_array = Some(value),
             27 => init_arraysz = Some(value),
             DT_GNU_HASH => gnu_hash = Some(value),
+            DT_VERSYM => versym = Some(value),
             0x6FFF_FFF9 => relacount = Some(value),
             DT_FLAGS_1 => flags_1 = Some(value),
+            DT_VERNEED => verneed = Some(value),
+            DT_VERNEEDNUM => verneednum = Some(value),
             _ => {}
         }
         k += 1;
@@ -883,6 +889,9 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
         field(jmprel.is_none(), "DT_JMPREL forbidden in StaticPie", jmprel.unwrap_or(0))?;
         field(pltrelsz.is_none(), "DT_PLTRELSZ forbidden in StaticPie", pltrelsz.unwrap_or(0))?;
         field(pltrel.is_none(), "DT_PLTREL forbidden in StaticPie", pltrel.unwrap_or(0))?;
+        field(versym.is_none(), "DT_VERSYM forbidden in StaticPie", versym.unwrap_or(0))?;
+        field(verneed.is_none(), "DT_VERNEED forbidden in StaticPie", verneed.unwrap_or(0))?;
+        field(verneednum.is_none(), "DT_VERNEEDNUM forbidden in StaticPie", verneednum.unwrap_or(0))?;
         let f1 = flags_1.ok_or(CheckError::Missing { what: "DT_FLAGS_1 (DF_1_PIE)" })?;
         field(f1 & DF_1_PIE != 0, "DT_FLAGS_1 missing DF_1_PIE", f1)?;
         let mut relative = 0u32;
@@ -953,6 +962,90 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
     file_of(hash, 8 + 4 * (buckets + nsyms), false, "DT_HASH tables")?;
     field(syment == Some(24), "DT_SYMENT", syment.unwrap_or(0))?;
     file_of(symtab.ok_or(CheckError::Missing { what: "DT_SYMTAB" })?, nsyms * 24, false, "DT_SYMTAB")?;
+    match (versym, verneed, verneednum) {
+        (None, None, None) => {}
+        (Some(vs), Some(vn), Some(vnum)) => {
+            field(vnum > 0 && vnum <= u64::from(needed), "DT_VERNEEDNUM", vnum)?;
+            if vs % 2 != 0 {
+                return Err(CheckError::Align { what: "DT_VERSYM", at: vs });
+            }
+            let versym_at = file_of(vs, nsyms * 2, false, "DT_VERSYM")?;
+            if vn % 4 != 0 {
+                return Err(CheckError::Align { what: "DT_VERNEED", at: vn });
+            }
+            let str_end = file_index("DT_STRTAB", strings + strsz)?;
+            let mut cur_vn = vn;
+            let mut total_aux = 0u64;
+            let mut max_ver = 1u16;
+            for g in 0..vnum {
+                let vn_off = file_of(cur_vn, 16, false, "Elf64_Verneed")?;
+                let vn_version = r16(file, vn_off, "Elf64_Verneed.vn_version")?;
+                let vn_cnt = r16(file, vn_off + 2, "Elf64_Verneed.vn_cnt")?;
+                let vn_file = u64::from(r32(file, vn_off + 4, "Elf64_Verneed.vn_file")?);
+                let vn_aux = u64::from(r32(file, vn_off + 8, "Elf64_Verneed.vn_aux")?);
+                let vn_next = u64::from(r32(file, vn_off + 12, "Elf64_Verneed.vn_next")?);
+                field(vn_version == 1, "Elf64_Verneed.vn_version", u64::from(vn_version))?;
+                field(vn_cnt > 0, "Elf64_Verneed.vn_cnt", u64::from(vn_cnt))?;
+                field(vn_file < strsz, "Elf64_Verneed.vn_file", vn_file)?;
+                let fstart = file_index("Elf64_Verneed.vn_file", strings + vn_file)?;
+                field(file.get(fstart).map_or(false, |&b| b != 0), "Elf64_Verneed.vn_file empty", vn_file)?;
+                field(vn_aux >= 16 && vn_aux % 4 == 0, "Elf64_Verneed.vn_aux", vn_aux)?;
+                let mut cur_aux = cur_vn.checked_add(vn_aux)
+                    .ok_or(CheckError::Bounds { what: "Elf64_Vernaux", at: cur_vn })?;
+                for a in 0..u64::from(vn_cnt) {
+                    let aux_off = file_of(cur_aux, 16, false, "Elf64_Vernaux")?;
+                    let vna_hash = r32(file, aux_off, "Elf64_Vernaux.vna_hash")?;
+                    let vna_flags = r16(file, aux_off + 4, "Elf64_Vernaux.vna_flags")?;
+                    let vna_other = r16(file, aux_off + 6, "Elf64_Vernaux.vna_other")?;
+                    let vna_name = u64::from(r32(file, aux_off + 8, "Elf64_Vernaux.vna_name")?);
+                    let vna_next = u64::from(r32(file, aux_off + 12, "Elf64_Vernaux.vna_next")?);
+                    field(vna_flags == 0, "Elf64_Vernaux.vna_flags", u64::from(vna_flags))?;
+                    field(vna_other >= 2, "Elf64_Vernaux.vna_other", u64::from(vna_other))?;
+                    field(vna_name < strsz, "Elf64_Vernaux.vna_name", vna_name)?;
+                    let nstart = file_index("Elf64_Vernaux.vna_name", strings + vna_name)?;
+                    let ntail = file.get(nstart..str_end)
+                        .ok_or(CheckError::Bounds { what: "Elf64_Vernaux.vna_name", at: strings + vna_name })?;
+                    let nlen = ntail.iter().position(|&b| b == 0)
+                        .ok_or(CheckError::Bounds { what: "Elf64_Vernaux.vna_name", at: strings + vna_name })?;
+                    field(nlen > 0, "Elf64_Vernaux.vna_name empty", vna_name)?;
+                    let nbytes = ntail.get(..nlen)
+                        .ok_or(CheckError::Bounds { what: "Elf64_Vernaux.vna_name", at: strings + vna_name })?;
+                    field(vna_hash == crate::elf::elf_sysv_hash(nbytes), "Elf64_Vernaux.vna_hash", u64::from(vna_hash))?;
+                    total_aux += 1;
+                    if vna_other > max_ver {
+                        max_ver = vna_other;
+                    }
+                    if a + 1 == u64::from(vn_cnt) {
+                        field(vna_next == 0, "Elf64_Vernaux.vna_next at tail", vna_next)?;
+                    } else {
+                        field(vna_next >= 16 && vna_next % 4 == 0, "Elf64_Vernaux.vna_next", vna_next)?;
+                        cur_aux = cur_aux.checked_add(vna_next)
+                            .ok_or(CheckError::Bounds { what: "Elf64_Vernaux", at: cur_aux })?;
+                    }
+                }
+                if g + 1 == vnum {
+                    field(vn_next == 0, "Elf64_Verneed.vn_next at tail", vn_next)?;
+                } else {
+                    field(vn_next >= 16 && vn_next % 4 == 0, "Elf64_Verneed.vn_next", vn_next)?;
+                    cur_vn = cur_vn.checked_add(vn_next)
+                        .ok_or(CheckError::Bounds { what: "Elf64_Verneed", at: cur_vn })?;
+                }
+            }
+            field(u64::from(max_ver) == 1 + total_aux, "DT_VERNEED version index range", u64::from(max_ver))?;
+            let sym0 = r16(file, versym_at, "DT_VERSYM[0]")?;
+            field(sym0 == 0, "DT_VERSYM[0]", u64::from(sym0))?;
+            for s in 1..nsyms {
+                let sv = r16(file, versym_at + s * 2, "DT_VERSYM")? & 0x7FFF;
+                field(sv >= 1 && sv <= max_ver, "DT_VERSYM entry", u64::from(sv))?;
+            }
+        }
+        (None, Some(_), None | Some(_))
+        | (Some(_), None, None | Some(_))
+        | (None, None, Some(_))
+        | (Some(_), Some(_), None) => {
+            return Err(CheckError::Missing { what: "matching DT_VERSYM / DT_VERNEED / DT_VERNEEDNUM" });
+        }
+    }
     field(relaent == Some(24), "DT_RELAENT", relaent.unwrap_or(0))?;
     field(relasz % 24 == 0, "DT_RELASZ", relasz)?;
     field(relasz / 24 <= u64::from(u32::MAX), "DT_RELA count", relasz / 24)?;

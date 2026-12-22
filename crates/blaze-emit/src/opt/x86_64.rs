@@ -1291,6 +1291,10 @@ pub(super) fn x64_inst_vec_supported(
                 is_vec256_ty(ty) == Some((0, false))
                     && is_vec256_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)))) == Some((0, false))
                     && is_vec256_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 3)))) == Some((0, false))
+            } else if name == b"llvm.x86.sse2.pmulhu.w" && argc == 2 {
+                is_vec128_ty(ty) == Some((1, false))
+                    && is_vec128_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)))) == Some((1, false))
+                    && is_vec128_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 3)))) == Some((1, false))
             } else if has_avx2 && (name == b"blaze.neon.sdot" || name == b"blaze.neon.udot") && argc == 3 {
                 is_vec128_ty(ty) == Some((2, false))
                     && is_vec128_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)))) == Some((2, false))
@@ -1433,9 +1437,9 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
         let wide_ovf_ty = is_x64_wide_ovf_pair(view, ty);
         let i128_ty = is_i128_ty(ty);
         let op = view.op(inst);
-        if op == Op::SlotAddr && view.slots.get(to_idx(at_u32(view.data, inst))).is_none_or(|slot| slot.align > 4) {
+        if op == Op::SlotAddr && view.slots.get(to_idx(at_u32(view.data, inst))).is_none_or(|slot| slot.align > 12) {
             return Err(TierError::Refused {
-                tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 slot needs stack realignment above 16 bytes",
+                tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 slot alignment exceeds 4 KiB",
             });
         }
         let asm_checked = asm::check(view, inst);
@@ -2099,6 +2103,7 @@ pub(crate) struct X64EmitCtx<'b, 'a> {
     frame_delta: i32,
     cs_bytes: i32,
     frame_bytes: i32,
+    stack_align: i32,
     stack_guard_disp: Option<i32>,
     win64_byval_base: i32,
     outgoing_bytes: i32,
@@ -2144,6 +2149,10 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
                 x64::load_disp(&mut (&mut *buf, alloc), 8, R11, RSP, 0);
             }
         }
+        if self.stack_align > 16 {
+            x64::alu_ri(&mut (&mut *buf, alloc), true, 4, RSP, -self.stack_align);
+            x64::load_disp(&mut (&mut *buf, alloc), 8, R11, RSP, 0);
+        }
         if let Some(disp) = self.stack_guard_disp {
             stack_protect::emit_x86_64_prologue_canary(&mut (&mut *buf, alloc), disp, LINUX_X86_64_CANARY_OFFSET);
         }
@@ -2166,7 +2175,7 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
                     .wrapping_add(self.frame_delta);
                 x64::movdqu_load(&mut (&mut *buf, alloc), x, self.frame_reg, off);
             }
-            if self.has_dyn_alloca {
+            if self.has_dyn_alloca || self.stack_align > 16 {
                 x64::lea_base_disp(&mut (&mut *buf, alloc), true, RSP, RBP, -self.cs_bytes);
             } else if self.frame_bytes > 0 {
                 x64::alu_ri(&mut (&mut *buf, alloc), true, 0, RSP, self.frame_bytes); // add rsp, frame_bytes
@@ -4315,7 +4324,25 @@ fn emit_x64_body<'a>(
         .then(|| align_u64(raw_frame, 16).ok_or(FRAME_OVERFLOW)).transpose()?;
     let raw_frame = va_save_at.map_or(raw_frame, |at| at + VA_SAVE_BYTES);
     let has_landing = !cleanup.is_empty();
-    let mut needs_frame = has_calls || has_landing || has_dyn_alloca || !saved_cs.is_empty() || !saved_cs_xmm.is_empty() || raw_frame > 0 || has_incoming_stack_args;
+    let max_slot_align = view
+        .slots
+        .iter()
+        .map(|s| 1u64 << s.align.min(12))
+        .max()
+        .unwrap_or(16)
+        .max(16);
+    let Ok(stack_align) = i32::try_from(max_slot_align) else {
+        return Err(FRAME_OVERFLOW);
+    };
+    let needs_realign = stack_align > 16;
+    if needs_realign && (has_dyn_alloca || has_landing || va_save_at.is_some()) {
+        return Err(TierError::Refused {
+            tier: TIER,
+            inst: None,
+            what: "x86-64 over-aligned slot combined with dyn alloca, landing pad, or varargs",
+        });
+    }
+    let mut needs_frame = has_calls || has_landing || has_dyn_alloca || needs_realign || !saved_cs.is_empty() || !saved_cs_xmm.is_empty() || raw_frame > 0 || has_incoming_stack_args;
     // push rbp aligns RSP. Round the entire area below RBP once, including
     // the callee-save pushes, so both calls and the register save area align.
     let cs_bytes_i32 = i32_of(saved_cs.len()) * 8;
@@ -4329,6 +4356,11 @@ fn emit_x64_body<'a>(
         .place(frame_bytes.cast_unsigned())
         .ok_or(TierError::Refused { tier: TIER, inst: None, what: "stack protector frame overflow" })?;
     let stack_guard_disp = if guard_plan.needs_guard {
+        if needs_realign {
+            return Err(TierError::Refused {
+                tier: TIER, inst: None, what: "x86-64 over-aligned slot combined with stack protector",
+            });
+        }
         if func_abi != X64Abi::SysV64 {
             return Err(TierError::Refused { tier: TIER, inst: None, what: "stack protector requires the Linux SysV runtime" });
         }
@@ -4382,7 +4414,8 @@ fn emit_x64_body<'a>(
                 });
             }
         }
-        out.frame = total.cast_unsigned();
+        let align_pad = if needs_realign { stack_align.cast_unsigned() } else { 0 };
+        out.frame = total.cast_unsigned().checked_add(align_pad).ok_or(FRAME_OVERFLOW)?;
         out.unwind_frame = (!wrapped).then_some(Frame { x_pairs, d_pairs });
     }
 
@@ -4426,6 +4459,7 @@ fn emit_x64_body<'a>(
         frame_delta,
         cs_bytes: cs_bytes_i32,
         frame_bytes,
+        stack_align,
         stack_guard_disp,
         win64_byval_base,
         outgoing_bytes,
@@ -5630,6 +5664,17 @@ fn emit_x64_vec_inst<'a>(
                             } else {
                                 let rhs_reg = sse_rhs(&mut code.0, vd, vt, vi);
                                 x64::pshufb_xmm(&mut code.0, vd, rhs_reg);
+                            }
+                        } else if name == b"llvm.x86.sse2.pmulhu.w" {
+                            let lhs_v = at_u32(view.extra, at + 2);
+                            let rhs_v = at_u32(view.extra, at + 3);
+                            let va = ctx.load_vec(&mut code.0, lhs_v, XMM14)?;
+                            let vb = ctx.load_vec(&mut code.0, rhs_v, XMM15)?;
+                            if has_avx2 {
+                                x64::avx_vec_int_bin_w(&mut code.0, false, 0xe4, vd, va, vb);
+                            } else {
+                                let rhs_reg = sse_rhs(&mut code.0, vd, va, vb);
+                                x64::vec_int_bin(&mut code.0, 0xe4, vd, rhs_reg);
                             }
                         } else {
                             return Err(TierError::Refused {
@@ -7524,8 +7569,9 @@ fn emit_x64_alu_mem_inst<'a>(
                 }
                 Op::TlsAddr => {
                     // System V AMD64 ELF indexed thread-local fast path + slow-path getter (`blaze-code/src/tls.rs`):
-                    //   rdi = &DESC (GotPc32), r10 = DESC.root (signed offset from %fs:0),
-                    //   rdx = fs:[0] + r10 (root_at), r11 = *root_at (table), rsi = INDEX (GotPc32),
+                    //   rdi = &DESC (GotPc32), rsi = INDEX (GotPc32), r10 = DESC.root (signed offset from %fs:0, or 0 for dylibs),
+                    //   if r10 == 0: rdx = 0 and call TlsGetter(desc, index, 0) via pthread_getspecific,
+                    //   else: rdx = fs:[0] + sign_extend_63(r10) (root_at), r11 = *root_at (table),
                     //   fast hit: rax = table.slots[index] (`[r11 + rsi*8 + 32]`),
                     //   slow miss: call TlsGetter(rdi=desc, rsi=index, rdx=root_at) -> rax!
                     let (rd, sp) = ctx.dst_gpr(inst)?;
@@ -7535,15 +7581,18 @@ fn emit_x64_alu_mem_inst<'a>(
                     let getter_t = resolve_x64_outside(names, Outside::TlsGetter, Space::Func, true, out, inst)?;
                     let d_desc = u32_of(x64::mov_rip_got(&mut code.0, RDI));
                     out.relocs.push(Reloc { at: d_desc, in_relro: false, kind: RelocKind::GotPc32, target: desc_t, addend: -4 });
+                    let d_idx = u32_of(x64::mov_rip_got(&mut code.0, RSI));
+                    out.relocs.push(Reloc { at: d_idx, in_relro: false, kind: RelocKind::GotPc32, target: idx_t, addend: -4 });
                     x64::load_disp(&mut (&mut code.0, alloc), 8, R10, RDI, blaze_code::tls::DESC_ROOT);
+                    x64::alu_rr(&mut (&mut code.0, alloc), false, 0x31, RDX, RDX);
+                    x64::test_rr(&mut (&mut code.0, alloc), true, R10, R10);
+                    let no_root = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
                     // Sign-extend bit 62 over the `ROOT_OWN` flag bit (bit 63).
                     x64::shift_ri(&mut code.0, true, 4, R10, 1);
                     x64::shift_ri(&mut code.0, true, 7, R10, 1);
                     x64::mov_fs_zero(&mut (&mut code.0, alloc), RDX);
                     x64::alu_rr(&mut (&mut code.0, alloc), true, 0x01, RDX, R10);
                     x64::load_disp(&mut (&mut code.0, alloc), 8, R11, RDX, 0);
-                    let d_idx = u32_of(x64::mov_rip_got(&mut code.0, RSI));
-                    out.relocs.push(Reloc { at: d_idx, in_relro: false, kind: RelocKind::GotPc32, target: idx_t, addend: -4 });
                     x64::test_rr(&mut (&mut code.0, alloc), true, R11, R11);
                     let no_table = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
                     x64::load_disp(&mut (&mut code.0, alloc), 8, R10, R11, blaze_code::tls::TABLE_LEN);
@@ -7552,6 +7601,7 @@ fn emit_x64_alu_mem_inst<'a>(
                     x64::load_sib_disp(&mut code.0, 8, RAX, R11, RSI, 3, blaze_code::tls::TABLE_SLOTS);
                     x64::test_rr(&mut (&mut code.0, alloc), true, RAX, RAX);
                     let found = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ne);
+                    patch_here(code.as_mut_slice(), no_root)?;
                     patch_here(code.as_mut_slice(), no_table)?;
                     patch_here(code.as_mut_slice(), too_short)?;
                     ctx.emit_relocated_call(&mut code.0, out, getter_t, ctx.record_continue);

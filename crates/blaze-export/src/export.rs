@@ -1177,12 +1177,10 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
             let libs = natives.as_ref().map(|(_, libraries)| libraries.as_slice());
             #[cfg(not(feature = "native"))]
             let libs = None;
-            #[cfg(feature = "native")]
-            let root_off = elf::tls_root_offset_for(arch, natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
-            #[cfg(not(feature = "native"))]
-            let root_off = elf::tls_root_offset_without_native(arch);
             let plan = elf::plan_for_arch(arch, libs, init_plan.has_inits());
-            (plan, root_off | blaze_code::tls::ROOT_OWN, 0u64)
+            // Shared libraries do not own the main executable's PT_TLS root slot.
+            // DESC.root = 0 routes Op::TlsAddr to TlsGetter and pthread_getspecific(DESC.key).
+            (plan, 0u64, 0u64)
         }
         Platform::WindowsX86_64 | Platform::WindowsArm64 => (pe::plan_for(), 0u64, 0u64),
     };

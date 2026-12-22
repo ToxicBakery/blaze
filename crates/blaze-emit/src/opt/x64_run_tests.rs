@@ -2120,6 +2120,38 @@ fn x64_crc32_and_pshufb_match_hardware_oracle() {
         });
         assert_eq!(out, want, "avx2 pshufb mismatch");
     }
+
+    if is_x86_feature_detected!("sse2") {
+        let v8 = must_some(Ty::vector(Scalar::I16, 8));
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let pa = b.param(Ty::PTR);
+        let pb = b.param(Ty::PTR);
+        let pout = b.param(Ty::PTR);
+        let va = b.load(v8, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+        let vb = b.load(v8, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+        let isig = b.sig(Conv::C, Variadic::No, &[Param::of(v8), Param::of(v8)], &[Param::of(v8)]);
+        let iid = b.intrinsic("llvm.x86.sse2.pmulhu.w", isig);
+        let vr = b.target_intrinsic(iid, &[va, vb]);
+        b.store(Flags::NONE, vr, pout, 0, MemAttrs::aligned(0));
+        let zero = b.iconst(Ty::I64, 0);
+        b.ret(&[zero]);
+        let f = must_ok(b.finish_checked());
+        let emitted = must_ok(Optimizer::standalone().emit(must_ok(verify(f.view())), &NoNames, LINUX_X64, alloc));
+        let exec = must_some(place_x64(&emitted));
+        let a: [u16; 8] = [0, 1, 0x8000, 0xffff, 0x1234, 0xabcd, 0x7fff, 0xfedc];
+        let b_in: [u16; 8] = [0xffff, 0xffff, 0x8000, 0xffff, 0x5678, 0xef01, 0x0002, 0xba98];
+        let mut out = [0u16; 8];
+        // SAFETY: matches the placed SysV signature.
+        let run: unsafe extern "C" fn(*const u16, *const u16, *mut u16) -> u64 = unsafe { exec.as_fn() };
+        // SAFETY: Both inputs and the separate result span 16 bytes each.
+        unsafe { run(a.as_ptr(), b_in.as_ptr(), out.as_mut_ptr()) };
+        let want: [u16; 8] = core::array::from_fn(|i| must_ok(u16::try_from((u32::from(a[i]) * u32::from(b_in[i])) >> 16)));
+        assert_eq!(out, want, "sse2 pmulhuw mismatch");
+    }
 }
 
 /// Hardware oracle for x86-64 `#[unsafe(naked)]` (`naked_asm!` with local numeric label `jz 2f`,

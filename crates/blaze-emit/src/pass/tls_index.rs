@@ -60,6 +60,17 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         self.ld_word(X9, RelocTo::TlsDesc);
         self.put(enc::ldr(Size::X, X10, X9, DESC_ROOT_WORDS));
+        self.ld_word(X13, RelocTo::TlsIndex(rec.place));
+        let no_root = match self.isa.os {
+            Os::MacOs => None,
+            // On Linux, DESC.root == 0 disables the static PT_TLS slot (ELF shared libraries use pthread_getspecific).
+            Os::Linux => {
+                self.put(enc::movz(X11, 0, 0));
+                let at = self.here();
+                self.put(enc::cbz(X10, 0));
+                Some(at)
+            }
+        };
         self.put(enc_tls::and_clear_bit63(X10, X10));
         match self.isa.os {
             Os::MacOs => {
@@ -77,7 +88,6 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         self.put(enc::add(X11, X11, X10));
         self.put(enc::ldr(Size::X, X12, X11, 0));
-        self.ld_word(X13, RelocTo::TlsIndex(rec.place));
         let no_table = self.here();
         self.put(enc::cbz(X12, 0));
         self.put(enc::ldr(Size::X, X14, X12, TABLE_LEN_WORDS));
@@ -89,6 +99,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let found = self.here();
         self.put(enc::cbnz(X0, 0));
         // slow: the getter makes the table, grows it or makes the copy.
+        if let Some(at) = no_root {
+            self.land(at)?;
+        }
         self.land(no_table)?;
         self.land(too_short)?;
         self.put(enc::mov(X0, X9));

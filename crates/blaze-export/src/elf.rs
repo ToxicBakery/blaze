@@ -200,15 +200,19 @@ const DT_DEBUG: u64 = 21;
 const DT_INIT_ARRAY: u64 = 25;
 const DT_INIT_ARRAYSZ: u64 = 27;
 pub(crate) const DT_FLAGS: u64 = 30;
+pub(crate) const DT_VERSYM: u64 = 0x6FFF_FFF0;
 pub(crate) const DT_RELACOUNT: u64 = 0x6FFF_FFF9;
 pub(crate) const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
+pub(crate) const DT_VERNEED: u64 = 0x6FFF_FFFE;
+pub(crate) const DT_VERNEEDNUM: u64 = 0x6FFF_FFFF;
 pub(crate) const DF_BIND_NOW: u64 = 0x8;
 pub(crate) const DF_STATIC_TLS: u64 = 0x10;
 pub(crate) const DF_1_NOW: u64 = 0x1;
 /// `DF_1_NOW | DF_1_PIE`.
 const DF_1: u64 = DF_1_NOW | 0x0800_0000;
-/// The base dynamic section's entries (excluding extra native `DT_NEEDED` and `DT_INIT_ARRAY`).
-const DYN_COUNT: u64 = 16;
+/// Base dynamic entries (excluding extra native `DT_NEEDED` and `DT_INIT_ARRAY`).
+/// Includes 3 slots for `DT_VERSYM`, `DT_VERNEED`, and `DT_VERNEEDNUM`.
+const DYN_COUNT: u64 = 19;
 /// Static-PIE dynamic section's entries (excluding optional `DT_INIT_ARRAY`/`DT_INIT_ARRAYSZ`):
 /// `DT_RELA`, `DT_RELASZ`, `DT_RELAENT`, `DT_RELACOUNT`, `DT_FLAGS`, `DT_FLAGS_1`, `DT_NULL`.
 const DYN_COUNT_STATIC_PIE: u64 = 7;
@@ -246,6 +250,13 @@ const STATIC_PIE_DESC_LEN: usize = start::STATIC_PIE_DESC_MAGIC.len() * 8;
 const SHN_LORESERVE: u64 = 0xff00;
 pub(crate) const SHT_PROGBITS: u32 = 1;
 pub(crate) const SHT_STRTAB: u32 = 3;
+const SHT_DYNAMIC: u32 = 6;
+const SHT_DYNSYM: u32 = 11;
+const SHT_GNU_VERNEED: u32 = 0x6FFF_FFFE;
+const SHT_GNU_VERSYM: u32 = 0x6FFF_FFFF;
+const VER_NDX_LOCAL: u16 = 0;
+const VER_NDX_GLOBAL: u16 = 1;
+const VER_NEED_CURRENT: u16 = 1;
 pub(crate) const SHF_WRITE: u64 = 0x1;
 pub(crate) const SHF_ALLOC: u64 = 0x2;
 const SHF_MERGE: u64 = 0x10;
@@ -270,8 +281,8 @@ enum ElfKind<'e> {
     },
 }
 
-/// System V ELF hash (`DT_HASH`).
-fn elf_sysv_hash(name: &[u8]) -> u32 {
+/// System V ELF hash (`DT_HASH` and `Elf64_Vernaux.vna_hash`).
+pub(crate) fn elf_sysv_hash(name: &[u8]) -> u32 {
     let mut h: u32 = 0;
     for &b in name {
         h = (h << 4).wrapping_add(u32::from(b));
@@ -282,6 +293,77 @@ fn elf_sysv_hash(name: &[u8]) -> u32 {
         h &= !g;
     }
     h
+}
+
+/// Shared library that owns a versioned GNU ELF symbol.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum VerLib {
+    Libc,
+    Libm,
+}
+
+/// Returns the required GNU symbol version for multi-versioned glibc and libm imports.
+/// Without `DT_VERSYM`, glibc `ld.so` binds unversioned imports to the oldest compat ABI.
+fn symbol_version(arch: ElfArch, name: &str) -> Option<(VerLib, &'static str)> {
+    if arch == ElfArch::X86_64 {
+        match name {
+            "realpath" => return Some((VerLib::Libc, "GLIBC_2.3")),
+            "pthread_cond_broadcast"
+            | "pthread_cond_destroy"
+            | "pthread_cond_init"
+            | "pthread_cond_signal"
+            | "pthread_cond_timedwait"
+            | "pthread_cond_wait" => return Some((VerLib::Libc, "GLIBC_2.3.2")),
+            "nftw"
+            | "nftw64"
+            | "timer_create"
+            | "timer_delete"
+            | "timer_getoverrun"
+            | "timer_gettime"
+            | "timer_settime" => return Some((VerLib::Libc, "GLIBC_2.3.3")),
+            "pthread_attr_getaffinity_np"
+            | "pthread_attr_setaffinity_np"
+            | "pthread_getaffinity_np"
+            | "pthread_setaffinity_np"
+            | "regexec"
+            | "sched_getaffinity"
+            | "sched_setaffinity" => return Some((VerLib::Libc, "GLIBC_2.3.4")),
+            "lio_listio" | "lio_listio64" => return Some((VerLib::Libc, "GLIBC_2.4")),
+            "memcpy" => return Some((VerLib::Libc, "GLIBC_2.14")),
+            "posix_spawn" | "posix_spawnp" => return Some((VerLib::Libc, "GLIBC_2.15")),
+            "clock_getcpuclockid"
+            | "clock_getres"
+            | "clock_gettime"
+            | "clock_nanosleep"
+            | "clock_settime" => return Some((VerLib::Libc, "GLIBC_2.17")),
+            _ => {}
+        }
+    }
+    match name {
+        "fmemopen" => Some((VerLib::Libc, "GLIBC_2.22")),
+        "lgamma" | "lgammaf" | "lgammal" => Some((VerLib::Libm, "GLIBC_2.23")),
+        "quick_exit" => Some((VerLib::Libc, "GLIBC_2.24")),
+        "glob" | "glob64" => Some((VerLib::Libc, "GLIBC_2.27")),
+        "expf" | "exp2f" | "logf" | "log2f" | "powf" => Some((VerLib::Libm, "GLIBC_2.27")),
+        "exp" | "exp2" | "log" | "log2" | "pow" => Some((VerLib::Libm, "GLIBC_2.29")),
+        "totalorder"
+        | "totalorderf"
+        | "totalorderf128"
+        | "totalorderf32"
+        | "totalorderf32x"
+        | "totalorderf64"
+        | "totalorderf64x"
+        | "totalorderl"
+        | "totalordermag"
+        | "totalordermagf"
+        | "totalordermagf128"
+        | "totalordermagf32"
+        | "totalordermagf32x"
+        | "totalordermagf64"
+        | "totalordermagf64x"
+        | "totalordermagl" => Some((VerLib::Libm, "GLIBC_2.31")),
+        _ => None,
+    }
 }
 
 pub(crate) fn sym(out: &mut Vec<u8>, name: u32, info: u8, shndx: u16, value: u64) using alloc: Alloc<'_> {
@@ -950,9 +1032,15 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     #[cfg(not(feature = "native"))]
     let extra_needed: &[u32] = &[];
     let mut dynsym_at = 0u64;
+    let mut dynsym_len = 0u64;
     let mut dynstr_at = 0u64;
     let mut dynstr_len = 0u64;
     let mut hash_at = 0u64;
+    let mut versym_at = 0u64;
+    let mut versym_len = 0u64;
+    let mut verneed_at = 0u64;
+    let mut verneed_len = 0u64;
+    let mut verneednum = 0u32;
     let mut needed_libc = 0u32;
     let mut needed_libm = 0u32;
     let mut needed_libgcc_s = 0u32;
@@ -962,6 +1050,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     if !is_static_pie {
         dynsym_at = 0;
         meta.resize(usize_of(SYM, "ELF null symbol")?, 0);
+        let mut sym_ver_reqs = LinearGuard::new(Vec::<Option<(VerLib, &'static str)>>::new(), move |v| v.drop_with(alloc));
+        let mut needed_vers = LinearGuard::new(Vec::<(VerLib, &'static str)>::new(), move |v| v.drop_with(alloc));
+        sym_ver_reqs.push(None);
         let mut dynstr = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
         dynstr.push(0);
         needed_libc = u32_of(dynstr.len(), "DT_STRTAB offset")?;
@@ -1006,6 +1097,13 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             sym(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?, info, 0, 0);
             dynstr.extend_from_slice(import.name.as_bytes());
             dynstr.push(0);
+            let req = symbol_version(arch, import.name);
+            if let Some(pair) = req {
+                if !needed_vers.iter().any(|&existing| existing == pair) {
+                    needed_vers.push(pair);
+                }
+            }
+            sym_ver_reqs.push(req);
         }
         #[cfg(feature = "native")]
         if let Some(m) = native {
@@ -1017,6 +1115,13 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                 sym(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?, (bind << 4) | STT_NOTYPE, 0, 0);
                 dynstr.extend_from_slice(imp.name);
                 dynstr.push(0);
+                let req = core::str::from_utf8(imp.name).ok().and_then(|s| symbol_version(arch, s));
+                if let Some(pair) = req {
+                    if !needed_vers.iter().any(|&existing| existing == pair) {
+                        needed_vers.push(pair);
+                    }
+                }
+                sym_ver_reqs.push(req);
             }
         }
         #[cfg(feature = "native")]
@@ -1028,14 +1133,29 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             sym(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?, (STB_GLOBAL << 4) | sym_kind, 1, exp.at);
             dynstr.extend_from_slice(exp.name.as_bytes());
             dynstr.push(0);
+            sym_ver_reqs.push(None);
         }
+        // Append referenced GNU version strings to `.dynstr` in deterministic order.
+        let mut ver_rows = LinearGuard::new(Vec::<(VerLib, &'static str, u32, u16)>::new(), move |v| v.drop_with(alloc));
+        if !needed_vers.is_empty() {
+            needed_vers.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+            for (idx, &(lib, ver)) in needed_vers.iter().enumerate() {
+                let other = u16::try_from(idx.checked_add(2).ok_or(bad_range)?)
+                    .map_err(|cause| ExportError::Integer { cause, what: "ELF version index", len: usize_to_u64(idx) })?;
+                let name_off = u32_of(dynstr.len(), "DT_STRTAB offset")?;
+                dynstr.extend_from_slice(ver.as_bytes());
+                dynstr.push(0);
+                ver_rows.push((lib, ver, name_off, other));
+            }
+        }
+        let total_syms = export_sym_base.checked_add(exports.len()).ok_or(bad_range)?;
+        dynsym_len = u64_of(total_syms, "ELF symbol count")?.checked_mul(SYM).ok_or(bad_range)?;
         dynstr_at = u64_of(meta.len(), "meta offset")?;
         dynstr_len = u64_of(dynstr.len(), "DT_STRSZ")?;
         meta.extend_from_slice(&dynstr);
         bytes::pad(&mut meta, 8, bad_range,
             |cause| ExportError::Allocation { what: "ELF metadata padding", cause })?;
         hash_at = u64_of(meta.len(), "meta offset")?;
-        let total_syms = export_sym_base.checked_add(exports.len()).ok_or(bad_range)?;
         let nbucket = u32_of(exports.len().max(1), "DT_HASH nbucket")?;
         let nsyms = u32_of(total_syms, "DT_HASH nchain")?;
         let mut buckets = LinearGuard::new(Vec::<u32>::try_from_elem(0, usize_of(u64::from(nbucket), "DT_HASH nbucket")?)
@@ -1060,6 +1180,82 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         }
         bytes::pad(&mut meta, 8, bad_range,
             |cause| ExportError::Allocation { what: "ELF metadata padding", cause })?;
+        if !ver_rows.is_empty() {
+            versym_at = u64_of(meta.len(), "meta offset")?;
+            for (sym_i, req) in sym_ver_reqs.iter().enumerate() {
+                let entry = if sym_i == 0 {
+                    VER_NDX_LOCAL
+                } else if let Some((lib, ver)) = *req {
+                    let mut found = VER_NDX_GLOBAL;
+                    for &(r_lib, r_ver, _, other) in ver_rows.iter() {
+                        if r_lib == lib && r_ver == ver {
+                            found = other;
+                            break;
+                        }
+                    }
+                    found
+                } else {
+                    VER_NDX_GLOBAL
+                };
+                bytes::u16(&mut meta, entry);
+            }
+            versym_len = u64_of(total_syms, "DT_VERSYM count")?.checked_mul(2).ok_or(bad_range)?;
+            bytes::pad(&mut meta, 8, bad_range,
+                |cause| ExportError::Allocation { what: "ELF metadata padding", cause })?;
+            verneed_at = u64_of(meta.len(), "meta offset")?;
+            let mut groups: [(VerLib, usize, usize); 2] = [(VerLib::Libc, 0, 0), (VerLib::Libm, 0, 0)];
+            let mut ngroups = 0usize;
+            for target_lib in [VerLib::Libc, VerLib::Libm] {
+                let mut start = None;
+                let mut count = 0usize;
+                for (i, &(lib, _, _, _)) in ver_rows.iter().enumerate() {
+                    if lib == target_lib {
+                        if start.is_none() {
+                            start = Some(i);
+                        }
+                        count += 1;
+                    }
+                }
+                if let Some(s) = start {
+                    if let Some(slot) = groups.get_mut(ngroups) {
+                        *slot = (target_lib, s, count);
+                        ngroups += 1;
+                    }
+                }
+            }
+            verneednum = u32_of(ngroups, "DT_VERNEEDNUM")?;
+            for g in 0..ngroups {
+                let &(lib, start, count) = groups.get(g).ok_or(bad_range)?;
+                let vn_file = match lib {
+                    VerLib::Libc => needed_libc,
+                    VerLib::Libm => needed_libm,
+                };
+                let vn_cnt = u16::try_from(count)
+                    .map_err(|cause| ExportError::Integer { cause, what: "Elf64_Verneed.vn_cnt", len: usize_to_u64(count) })?;
+                let vn_next = if g + 1 == ngroups {
+                    0u32
+                } else {
+                    16u32.checked_add(16u32.checked_mul(u32::from(vn_cnt)).ok_or(bad_range)?).ok_or(bad_range)?
+                };
+                bytes::u16(&mut meta, VER_NEED_CURRENT);
+                bytes::u16(&mut meta, vn_cnt);
+                bytes::u32(&mut meta, vn_file);
+                bytes::u32(&mut meta, 16);
+                bytes::u32(&mut meta, vn_next);
+                let slice = ver_rows.get(start..start + count).ok_or(bad_range)?;
+                for (a, &(_, ver, name_off, other)) in slice.iter().enumerate() {
+                    let vna_next = if a + 1 == count { 0u32 } else { 16u32 };
+                    bytes::u32(&mut meta, elf_sysv_hash(ver.as_bytes()));
+                    bytes::u16(&mut meta, 0);
+                    bytes::u16(&mut meta, other);
+                    bytes::u32(&mut meta, name_off);
+                    bytes::u32(&mut meta, vna_next);
+                }
+            }
+            verneed_len = u64_of(meta.len(), "meta offset")? - verneed_at;
+            bytes::pad(&mut meta, 8, bad_range,
+                |cause| ExportError::Allocation { what: "ELF metadata padding", cause })?;
+        }
     }
     let rela_at = u64_of(meta.len(), "meta offset")?;
     let got_at = laid.got_at;
@@ -1317,7 +1513,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let native_tls = native.and_then(|m| m.tls.map(|t| (m, t)));
     #[cfg(not(feature = "native"))]
     let native_tls: Option<core::convert::Infallible> = None;
-    let tls_phdr = match (laid.has_tls, native_tls) {
+    // Only the main executable owns static PT_TLS slots for Rust TLS.
+    // Shared libraries use DESC.root = 0 and resolve TLS through pthread_getspecific(DESC.key).
+    let has_rust_static_tls = laid.has_tls && !is_dylib;
+    let tls_phdr = match (has_rust_static_tls, native_tls) {
         (false, None) => None,
         (true, None) => Some(TlsPhdr {
             offset: laid.data_at,
@@ -1406,7 +1605,22 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         shstrtab.extend_from_slice(sec.section.as_bytes());
         shstrtab.push(0);
     }
-    let shnum = (3 + u64::from(debug_line_shname.is_some()))
+    let ver_shnames = if verneednum > 0 {
+        let dynamic_off = u32_of(shstrtab.len(), ".shstrtab offset")?;
+        shstrtab.extend_from_slice(b".dynamic\0");
+        let dynsym_off = u32_of(shstrtab.len(), ".shstrtab offset")?;
+        shstrtab.extend_from_slice(b".dynsym\0");
+        let dynstr_off = u32_of(shstrtab.len(), ".shstrtab offset")?;
+        shstrtab.extend_from_slice(b".dynstr\0");
+        let versym_off = u32_of(shstrtab.len(), ".shstrtab offset")?;
+        shstrtab.extend_from_slice(b".gnu.version\0");
+        let verneed_off = u32_of(shstrtab.len(), ".shstrtab offset")?;
+        shstrtab.extend_from_slice(b".gnu.version_r\0");
+        Some((dynamic_off, dynsym_off, dynstr_off, versym_off, verneed_off))
+    } else {
+        None
+    };
+    let shnum = (3 + u64::from(debug_line_shname.is_some()) + if ver_shnames.is_some() { 5 } else { 0 })
         .saturating_add(u64_of(laid.placed_sections.len(), "custom ELF sections")?);
     // Counts at or above SHN_LORESERVE require extended section numbering.
     if shnum >= SHN_LORESERVE {
@@ -1425,7 +1639,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         .filter(|&n| isize::try_from(n).is_ok()).ok_or(file_limit)?;
 
     // Dynamic section entries (written into the reserved head of `laid.konst`).
-    let mut dyn_entries = LinearGuard::new(Vec::<(u64, u64)>::try_with_capacity(extra_needed.len().checked_add(18).ok_or(bad_range)?)
+    let mut dyn_entries = LinearGuard::new(Vec::<(u64, u64)>::try_with_capacity(extra_needed.len().checked_add(22).ok_or(bad_range)?)
         .map_err(|cause| ExportError::Allocation { what: "ELF metadata", cause })?, move |v| v.drop_with(alloc));
     let elf_inits = match laid.inits {
         Some((vaddr, len)) => Some((vaddr, len)),
@@ -1438,7 +1652,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let has_native_static_tls = native.map_or(false, |m| m.static_tls);
     #[cfg(not(feature = "native"))]
     let has_native_static_tls = false;
-    let dt_flags = if has_native_static_tls || (is_dylib && laid.has_tls) {
+    let dt_flags = if has_native_static_tls {
         DF_BIND_NOW | DF_STATIC_TLS
     } else {
         DF_BIND_NOW
@@ -1489,6 +1703,13 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             (DT_FLAGS, dt_flags),
             (DT_FLAGS_1, dt_flags_1),
         ]);
+        if verneednum > 0 {
+            dyn_entries.extend_from_slice(&[
+                (DT_VERSYM, meta_at + versym_at),
+                (DT_VERNEED, meta_at + verneed_at),
+                (DT_VERNEEDNUM, u64::from(verneednum)),
+            ]);
+        }
         if !is_dylib {
             dyn_entries.push((DT_DEBUG, 0));
         }
@@ -1610,6 +1831,39 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         section(Shdr {
             name, kind: SHT_PROGBITS, flags, addr: sec.at, offset: sec.at, size: sec.len,
             align: u64::from(sec.align), ..Shdr::default()
+        });
+    }
+    if let Some((dynamic_name, dynsym_name, dynstr_name, versym_name, verneed_name)) = ver_shnames {
+        let base_shndx = 3u32
+            .checked_add(u32::from(debug_line_shname.is_some()))
+            .and_then(|n| n.checked_add(u32::try_from(laid.placed_sections.len()).ok()?))
+            .ok_or(bad_range)?;
+        let dynsym_shndx = base_shndx + 1;
+        let dynstr_shndx = base_shndx + 2;
+        section(Shdr {
+            name: dynamic_name, kind: SHT_DYNAMIC, flags: SHF_ALLOC | SHF_WRITE,
+            addr: laid.const_at, offset: laid.const_at, size: dyn_bytes,
+            link: dynstr_shndx, info: 0, align: 8, entsize: 16,
+        });
+        section(Shdr {
+            name: dynsym_name, kind: SHT_DYNSYM, flags: SHF_ALLOC,
+            addr: meta_at + dynsym_at, offset: meta_off + dynsym_at, size: dynsym_len,
+            link: dynstr_shndx, info: 1, align: 8, entsize: SYM,
+        });
+        section(Shdr {
+            name: dynstr_name, kind: SHT_STRTAB, flags: SHF_ALLOC,
+            addr: meta_at + dynstr_at, offset: meta_off + dynstr_at, size: dynstr_len,
+            link: 0, info: 0, align: 1, entsize: 0,
+        });
+        section(Shdr {
+            name: versym_name, kind: SHT_GNU_VERSYM, flags: SHF_ALLOC,
+            addr: meta_at + versym_at, offset: meta_off + versym_at, size: versym_len,
+            link: dynsym_shndx, info: 0, align: 2, entsize: 2,
+        });
+        section(Shdr {
+            name: verneed_name, kind: SHT_GNU_VERNEED, flags: SHF_ALLOC,
+            addr: meta_at + verneed_at, offset: meta_off + verneed_at, size: verneed_len,
+            link: dynstr_shndx, info: verneednum, align: 8, entsize: 0,
         });
     }
     let written_total = shoff + u64_of(section_headers.len(), "ELF section headers")?;

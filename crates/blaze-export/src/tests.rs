@@ -3363,6 +3363,124 @@ fn export_dylib_macos_and_linux_exports_func_and_static() -> TestResult {
     Ok(())
 }
 
+/// Linux ELF shared libraries use `DESC.root == 0`, omit static `PT_TLS`, and clear `DF_STATIC_TLS`
+/// so `dlopen` modules never collide with the host executable's `PT_TLS` root slot.
+#[test]
+fn linux_elf_dylib_tls_uses_zero_root_and_omits_static_tls() -> TestResult {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let desc_sym = sym("DYLIB_TLS_DESC");
+        let ender_sym = sym("dylib_tls_ender");
+        let fn_sym = sym("dylib_tls_fn");
+        let tls_var = Target { space: Space::Tls, symbol: sym("DYLIB_TLS_VAR") };
+        let init_bytes = 7u64.to_le_bytes();
+        let data = [Data {
+            target: tls_var,
+            bytes: &init_bytes,
+            align: 8,
+            words: &[],
+            outside: &[],
+            place: DataPlace::ReadOnly,
+        }];
+        let tls_rt = Some(TlsRuntime { descriptor: desc_sym, ender: ender_sym });
+        let exported = [("dylib_tls_fn", fn_sym)];
+
+        // Linux AArch64 shared library.
+        let a64_fn = {
+            let mut r = Emitted::new_in(alloc);
+            for inst in [ADRP_X0, LDR_X0, ADRP_X0, LDR_X0, RET] {
+                r.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            let t_desc = r.target(Target { space: Space::Static, symbol: desc_sym });
+            let t_var = r.target(tls_var);
+            r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: t_desc, addend: 0 });
+            r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_desc, addend: 0 });
+            r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: t_var, addend: 0 });
+            r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: t_var, addend: 0 });
+            declare(&mut r, &TestDeclares)?;
+            encoded(&seal(r)?, alloc)
+        };
+        let a64_ender = rec(&[RET], &[], &[]);
+        let a64_fns = [
+            RecordFunction { symbol: fn_sym, record: read_v2(a64_fn.as_slice()), tier: Tier::Fast },
+            RecordFunction { symbol: ender_sym, record: read_v2(a64_ender.as_slice()), tier: Tier::Fast },
+        ];
+        let a64_prog = RecordsProgramIn {
+            name: "dylib_tls_a64",
+            functions: &a64_fns,
+            data: &data,
+            entry: Entry::Hosted { start: fn_sym },
+            panic: Panic::Abort,
+            personality: None,
+            tls: tls_rt,
+            profile: None,
+            natives: None,
+            exports: &[],
+            inits: &[],
+            bootstrap_init: None,
+            symbol_names: &[],
+            producer: None,
+        };
+        let mut so_a64 = guard_bytes(CapVec::new());
+        export_records_dylib(&a64_prog, Platform::LinuxArm64, &exported, "libtls_a64.so", &mut so_a64)?;
+
+        // Linux x86-64 shared library.
+        let x64_fn = {
+            let mut r = Emitted::new_in(alloc);
+            r.is_x86_64 = true;
+            // mov rdi, [rip + desc@GOTPCREL]; mov rsi, [rip + var@GOTPCREL]; ret
+            r.code.extend_from_slice(&[
+                0x48, 0x8B, 0x3D, 0, 0, 0, 0,
+                0x48, 0x8B, 0x35, 0, 0, 0, 0,
+                0xC3,
+            ]);
+            let t_desc = r.target(Target { space: Space::Static, symbol: desc_sym });
+            let t_var = r.target(tls_var);
+            r.relocs.push(Reloc { at: 3, in_relro: false, kind: RelocKind::GotPc32, target: t_desc, addend: -4 });
+            r.relocs.push(Reloc { at: 10, in_relro: false, kind: RelocKind::GotPc32, target: t_var, addend: -4 });
+            declare(&mut r, &TestDeclares)?;
+            encoded(&blaze_tier::record::seal_x86_64(r)?, alloc)
+        };
+        let x64_ender = {
+            let mut r = Emitted::new_in(alloc);
+            r.is_x86_64 = true;
+            r.code.push(0xC3);
+            declare(&mut r, &TestDeclares)?;
+            encoded(&blaze_tier::record::seal_x86_64(r)?, alloc)
+        };
+        let x64_fns = [
+            RecordFunction { symbol: fn_sym, record: read_v2(x64_fn.as_slice()), tier: Tier::Optimized },
+            RecordFunction { symbol: ender_sym, record: read_v2(x64_ender.as_slice()), tier: Tier::Optimized },
+        ];
+        let x64_prog = RecordsProgramIn { functions: &x64_fns, name: "dylib_tls_x64", ..a64_prog };
+        let mut so_x64 = guard_bytes(CapVec::new());
+        export_records_dylib(&x64_prog, Platform::LinuxX86_64, &exported, "libtls_x64.so", &mut so_x64)?;
+
+        for (label, so) in [("LinuxArm64", so_a64.as_slice()), ("LinuxX86_64", so_x64.as_slice())] {
+            assert!(
+                elf_program_headers(so)?.all(|p| r32(p, 0) != elf::PT_TLS),
+                "{label} dylib must omit PT_TLS for Rust TLS"
+            );
+            let flags = elf_dynamic_tag(so, elf::DT_FLAGS)?;
+            assert_eq!(flags & elf::DF_STATIC_TLS, 0, "{label} dylib must not set DF_STATIC_TLS");
+            let init_sz = elf_dynamic_tag(so, elf::DT_INIT_ARRAYSZ)?;
+            assert_eq!(init_sz, 8, "{label} dylib must emit DT_INIT_ARRAY for tls_init");
+
+            // Writable data segment starts with the 40-byte DESC: key=0, root=0, count=1, cap=1.
+            let data_ph = elf_program_headers(so)?
+                .filter(|p| r32(p, 0) == elf::PT_LOAD && (r32(p, 4) & elf::PF_W) != 0)
+                .nth(1)
+                .ok_or("missing writable data PT_LOAD")?;
+            let data_off = usize::try_from(r64(data_ph, 8))?;
+            assert_eq!(r64(so, data_off), 0, "{label} DESC.key starts at 0");
+            assert_eq!(r64(so, data_off + 8), 0, "{label} DESC.root must be 0");
+            assert_eq!(r64(so, data_off + 16), 1, "{label} DESC.count");
+            assert_eq!(r64(so, data_off + 24), 1, "{label} DESC.cap");
+        }
+    }
+    Ok(())
+}
+
 /// Compiler provenance stamp round-trips cleanly through `read_producer` on both Mach-O and ELF
 /// executables (default and custom) and remains 100% byte-deterministic.
 #[test]
