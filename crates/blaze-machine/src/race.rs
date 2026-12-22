@@ -103,7 +103,7 @@ pub enum RaceSlot {
 
 /// One stackless polling step of a [`RaceBranch`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BranchStep<B, Out, Err> {
+pub enum BranchStep<#[blaze::linear] B, Out, Err> {
     /// Branch made bounded progress and is still waiting for its next event.
     Pending(B),
     /// Branch produced a candidate output ready for verification predicate evaluation.
@@ -193,7 +193,7 @@ pub enum RaceVerdict<AOut, BOut, AErr, BErr, ACancel, BCancel> {
 
 /// Outcome of a single incremental step on [`VerifiedRace::step_with`].
 #[derive(Debug)]
-pub enum RaceProgress<A: RaceBranch, B: RaceBranch> {
+pub enum RaceProgress<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> {
     /// Race is still active; continue stepping with the updated stackless [`VerifiedRace`].
     Pending(VerifiedRace<A, B>),
     /// Race concluded with a terminal [`RaceVerdict`].
@@ -213,7 +213,7 @@ pub enum RaceProgress<A: RaceBranch, B: RaceBranch> {
 /// deterministic exact-microsecond linear cancellation of the loser upon winner verification.
 #[blaze::linear]
 #[derive(Debug)]
-pub struct VerifiedRace<A: RaceBranch, B: RaceBranch> {
+pub struct VerifiedRace<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> {
     first: Option<A>,
     second: Option<B>,
     first_err: Option<BranchFailure<A::Error>>,
@@ -254,7 +254,7 @@ impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> VerifiedRac
         stopped: Stopped,
         now_us: u64,
     ) -> (Option<A::CancelReceipt>, Option<B::CancelReceipt>) {
-        let VerifiedRace { first, second, .. } = self;
+        let VerifiedRace { first, second, first_err: _, second_err: _, grace: _ } = self;
         let a = match first {
             Some(b) => Some(b.cancel_linear(stopped, now_us)),
             None => None,
@@ -382,18 +382,19 @@ impl<#[blaze::linear] A: RaceBranch, #[blaze::linear] B: RaceBranch> VerifiedRac
             },
         };
 
-        if first.is_none()
-            && second.is_none()
-            && let (Some(fe), Some(se)) = (first_err.take(), second_err.take())
-        {
-            return RaceProgress::Finished(RaceVerdict::BothFailed {
-                first: fe,
-                second: se,
-                finished_at_us: now_us,
-            });
+        match (first, second) {
+            (None, None) => {
+                if let (Some(fe), Some(se)) = (first_err.take(), second_err.take()) {
+                    return RaceProgress::Finished(RaceVerdict::BothFailed {
+                        first: fe,
+                        second: se,
+                        finished_at_us: now_us,
+                    });
+                }
+                RaceProgress::Pending(VerifiedRace { first: None, second: None, first_err, second_err, grace })
+            }
+            (first, second) => RaceProgress::Pending(VerifiedRace { first, second, first_err, second_err, grace }),
         }
-
-        RaceProgress::Pending(VerifiedRace { first, second, first_err, second_err, grace })
     }
 
     /// Drives this [`VerifiedRace`] deterministically over `schedule` (bounded by `max_steps`)

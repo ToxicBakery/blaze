@@ -196,7 +196,7 @@ impl<'a> Reader<'a> {
     /// Moves past the next `len` bytes.
     #[inline]
     pub fn skip(&mut self, len: usize) -> Result<(), Error> {
-        self.take(len).map(drop)
+        self.take(len).map(|_| ())
     }
 
     /// The next `N` bytes, as an array a caller can copy or read in place.
@@ -297,7 +297,7 @@ impl<'a> Reader<'a> {
     /// A `u32` length, then that many bytes.
     #[inline]
     pub fn bytes_u32(&mut self) -> Result<&'a [u8], Error> {
-        self.prefixed(Self::u32)
+        self.prefixed(|r| r.u32().map(|n| u64::from(n)))
     }
 
     /// A `u64` length, then that many bytes.
@@ -315,7 +315,7 @@ impl<'a> Reader<'a> {
     /// A `u32` length, then that many bytes of UTF-8.
     #[inline]
     pub fn str_u32(&mut self) -> Result<&'a str, Error> {
-        self.utf8(Self::u32)
+        self.utf8(|r| r.u32().map(|n| u64::from(n)))
     }
 
     /// A `u64` length, then that many bytes of UTF-8.
@@ -348,7 +348,7 @@ impl<'a> Reader<'a> {
     /// bytes that are not there.
     #[inline]
     pub fn count_u32(&mut self, each: usize) -> Result<usize, Error> {
-        self.counted(Self::u32, each)
+        self.counted(|r| r.u32().map(|n| u64::from(n)), each)
     }
 
     /// A `u64` count, as [`Reader::count_u32`].
@@ -372,11 +372,11 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
-    fn frame<N: Into<u64>>(
+    fn frame(
         mut self,
-        prefix: impl FnOnce(&mut Self) -> Result<N, Error>,
+        prefix: impl FnOnce(&mut Self) -> Result<u64, Error>,
     ) -> Result<VerifiedFrame<'a>, Error> {
-        let len: u64 = prefix(&mut self)?.into();
+        let len = prefix(&mut self)?;
         let Ok(len) = usize::try_from(len) else {
             return Err(self.short(usize::MAX));
         };
@@ -385,9 +385,9 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
-    fn prefixed<N: Into<u64>>(
+    fn prefixed(
         &mut self,
-        prefix: impl FnOnce(&mut Self) -> Result<N, Error>,
+        prefix: impl FnOnce(&mut Self) -> Result<u64, Error>,
     ) -> Result<&'a [u8], Error> {
         let frame = self.frame(prefix)?;
         self.at = frame.end;
@@ -395,9 +395,9 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
-    fn utf8<N: Into<u64>>(
+    fn utf8(
         &mut self,
-        prefix: impl FnOnce(&mut Self) -> Result<N, Error>,
+        prefix: impl FnOnce(&mut Self) -> Result<u64, Error>,
     ) -> Result<&'a str, Error> {
         let frame = self.frame(prefix)?;
         let text = core::str::from_utf8(frame.payload).map_err(|_| Error {
@@ -409,13 +409,13 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
-    fn counted<N: Into<u64>>(
+    fn counted(
         &mut self,
-        prefix: impl FnOnce(&mut Self) -> Result<N, Error>,
+        prefix: impl FnOnce(&mut Self) -> Result<u64, Error>,
         each: usize,
     ) -> Result<usize, Error> {
         let mut next = *self;
-        let count: u64 = prefix(&mut next)?.into();
+        let count = prefix(&mut next)?;
         if let Ok(n) = usize::try_from(count) {
             if n.checked_mul(each.max(1)).is_some_and(|need| need <= next.left()) {
                 self.at = next.at;

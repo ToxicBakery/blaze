@@ -262,7 +262,12 @@ impl<'u> Bindings<'u> {
             && super::path_end(v, body) == Some((end - 1, end))
         {
             if self.alloc_failure_shadows.is_none() {
-                self.alloc_failure_shadows = Some(shadows_alloc_failure(v, &mut self.refused));
+                if let Some(old) = blaze_own::replace_linear(
+                    &mut self.alloc_failure_shadows,
+                    Some(shadows_alloc_failure(v, &mut self.refused)),
+                ) {
+                    blaze_own::DropWith::drop_with(old, alloc);
+                }
             }
             let owner = if body == end - 1 {
                 None

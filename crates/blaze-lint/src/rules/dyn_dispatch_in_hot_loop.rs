@@ -96,8 +96,9 @@ impl<'u> Stream<'u> {
                     if !tok.after_dot() && !tok.after_colons() {
                         if view.is_ident(i, "let") && frame.vars_len < MAX_DYN_VARS {
                             if let Some(name) = parse_dyn_let_binding(view, i, frame.close) {
-                                if !frame.vars[..frame.vars_len].contains(&name) {
-                                    frame.vars[frame.vars_len] = name;
+                                if let Err(pos) = frame.vars[..frame.vars_len].binary_search(&name) {
+                                    frame.vars.copy_within(pos..frame.vars_len, pos + 1);
+                                    frame.vars[pos] = name;
                                     frame.vars_len += 1;
                                 }
                             }
@@ -127,7 +128,7 @@ impl<'u> Stream<'u> {
                                 (i > open && i < close).then(|| dyn_call_end(view, i, close)).flatten()
                             });
                             let end = iteration_end.or_else(|| {
-                                if tok.in_loop() && frame.vars[..frame.vars_len].contains(&name) {
+                                if tok.in_loop() && frame.vars[..frame.vars_len].binary_search(&name).is_ok() {
                                     dyn_call_end(view, i, frame.close)
                                 } else {
                                     None
@@ -280,7 +281,7 @@ fn iter_uses_dyn_var(view: &View<'_, '_>, from: usize, to: usize, dyn_vars: &[&s
     // Bounded: scans `from..to`.
     while k < to {
         if view.tok(k).is_some_and(|tok| !tok.after_dot() && !tok.after_colons())
-            && view.ident(k).is_some_and(|ident| dyn_vars.contains(&ident))
+            && view.ident(k).is_some_and(|ident| dyn_vars.binary_search(&ident).is_ok())
         {
             return true;
         }

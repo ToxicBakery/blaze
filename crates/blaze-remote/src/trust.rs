@@ -643,9 +643,12 @@ struct Anchors<'a> {
 
 impl Anchors<'_> {
     fn set(&mut self, namespace: u64, keys: &[PublicKey]) {
-        let slot = self.keys.entry(namespace).or_insert_with(cap::Vec::new);
         let replacement = with alloc = self.alloc { cap::Vec::from_slice(keys) };
-        replace_linear(slot, replacement).drop_with(self.alloc);
+        if let Some(slot) = self.keys.get_mut(&namespace) {
+            replace_linear(slot, replacement).drop_with(self.alloc);
+        } else if let Some(old) = self.keys.insert(namespace, replacement) {
+            old.drop_with(self.alloc);
+        }
     }
 }
 

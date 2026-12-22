@@ -188,20 +188,23 @@ pub fn plan_with_registries<'l, 'a, 'id>(
             line: last.line, name: last.name.as_str(), cause,
         })?,
     };
-    let mut units = Vec::new_in(alloc);
-    let mut skipped = Vec::new_in(alloc);
+    let mut units: Vec<Unit<'l, 'a>, Alloc<'a>> = Vec::new_in(alloc);
+    let mut skipped: Vec<Skip<'l>, Alloc<'a>> = Vec::new_in(alloc);
     let mut paths = 0u32;
     // Index inputs once. Unit order and the repository chosen for a shared commit
     // still follow the first occurrence in the lock, independent of index order.
-    let mut git_units = BTreeMap::new_in(alloc);
-    let mut registries = BTreeSet::new_in(alloc);
+    let mut git_units: BTreeMap<Oid, usize, Alloc<'a>> = BTreeMap::new_in(alloc);
+    let mut registries: BTreeSet<&str, Alloc<'a>> = BTreeSet::new_in(alloc);
     for allowed in allowed_sparse_registries {
         registries.try_insert(normalize(allowed)).map_err(|e| PlanRefused::Alloc(e.why))?;
     }
     // Version strings belong to the plan even when the registry storage is separate.
     let plan_alloc = alloc;
     with alloc = *reg_alloc.alloc() {
-        let mut unit_registries = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(*reg_alloc.alloc()));
+        let mut unit_registries = LinearGuard::new(
+            cap::Vec::<Option<&'l str>>::new(),
+            |v: cap::Vec<Option<&'l str>>| v.drop_with(*reg_alloc.alloc()),
+        );
         for (at, package) in lock.packages.iter().enumerate() {
             let entry = VerifiedLockEntry::read(at, package, &registries, plan_alloc)?;
             let (unit, registry) = match entry {

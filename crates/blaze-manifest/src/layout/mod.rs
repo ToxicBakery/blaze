@@ -619,7 +619,7 @@ impl<'a> Layout<'a> {
             // glob reads a directory's entries in name order; so do members and binaries here.
             out.as_mut_slice().sort_unstable();
             // Repeated entries must not multiply the frontier at every glob component.
-            out.dedup_with(drop);
+            out.dedup_with(|dup| drop(dup));
             if out.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
                 self.invalid_listing = true;
             }

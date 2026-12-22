@@ -683,7 +683,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             }
                         }
                     }
-                    state.aliases = Some(aliases);
+                    if let Some(old) = blaze_own::replace_linear(&mut state.aliases, Some(aliases)) {
+                        old.free();
+                    }
                 }
                 name.chars().next().is_some_and(char::is_uppercase)
                     || state.aliases.as_ref().is_some_and(|aliases| aliases.contains(name))

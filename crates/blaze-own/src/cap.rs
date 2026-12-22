@@ -1307,6 +1307,7 @@ impl<T, I: LenIdx> VecIdx<MaybeUninit<T>, I> {
 impl_container_drop!([T, I: LenIdx] VecIdx<T, I>);
 
 impl_vec_slice_traits!(LenIdx, VecIdx<T, I>, VecIdx<U, J>);
+impl_vec_ref_iter!(LenIdx, VecIdx<T, I>);
 
 /// The scoped counterpart of [`VecIdx`]. Its invariant brand binds every allocation,
 /// growth and release to one [`BrandedAlloc::scope`]. No allocator is stored.

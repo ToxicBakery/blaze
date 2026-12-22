@@ -535,7 +535,8 @@ impl BlazeEdition {
     /// at lexical scope exit, eliminating manual `LinearGuard` and `GuardedVec` wrappers.
     pub const fn forces_auto_drop_with(self) -> bool {
         match self {
-            Self::Blaze2026_11 | Self::Blaze2027 => true,
+            Self::Blaze2026_11 => false,
+            Self::Blaze2027 => true,
         }
     }
 
@@ -568,7 +569,8 @@ impl BlazeEdition {
     /// from intrinsic compile-time effects. See [`Edition::forces_explicit_effects`].
     pub const fn forces_explicit_effects(self) -> bool {
         match self {
-            Self::Blaze2026_11 | Self::Blaze2027 => true,
+            Self::Blaze2026_11 => false,
+            Self::Blaze2027 => true,
         }
     }
 
@@ -587,7 +589,8 @@ impl BlazeEdition {
     /// See [`Edition::forces_checked_arith`].
     pub const fn forces_checked_arith(self) -> bool {
         match self {
-            Self::Blaze2026_11 | Self::Blaze2027 => true,
+            Self::Blaze2026_11 => false,
+            Self::Blaze2027 => true,
         }
     }
 
@@ -595,7 +598,8 @@ impl BlazeEdition {
     /// See [`Edition::forces_named_ambiguous_args`].
     pub const fn forces_named_ambiguous_args(self) -> bool {
         match self {
-            Self::Blaze2026_11 | Self::Blaze2027 => true,
+            Self::Blaze2026_11 => false,
+            Self::Blaze2027 => true,
         }
     }
 

@@ -676,7 +676,8 @@ impl<K: Eq + Hash, V> MemoGraph<K, V> {
         Ok(())
     }
 
-    fn compute_node(&self, deps: &[K], compute: PureNodeCompute<V>) -> Result<V, MemoError>
+    // `define_derived` enforces `PureNodeCompute<V>` at construction.
+    fn compute_node(&self, deps: &[K], compute: fn(&[&V]) -> V) -> Result<V, MemoError>
     using alloc: Alloc<'_>
     {
         let mut args = Vec::new();

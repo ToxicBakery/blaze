@@ -332,12 +332,22 @@ impl Widen<i128> for u32 {
     }
 }
 
-#[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
+#[cfg(target_pointer_width = "64")]
 impl Cast<u32, usize> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: u32) -> usize {
-        usize::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        let [b0, b1, b2, b3] = x.to_le_bytes();
+        usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+    }
+}
+
+#[cfg(target_pointer_width = "32")]
+impl Cast<u32, usize> {
+    /// The same value: every value of the source fits.
+    #[inline(always)]
+    pub const fn widen(x: u32) -> usize {
+        usize::from_le_bytes(x.to_le_bytes())
     }
 }
 
@@ -353,7 +363,8 @@ impl Cast<u64, u128> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: u64) -> u128 {
-        u128::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = x.to_le_bytes();
+        u128::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0])
     }
 }
 

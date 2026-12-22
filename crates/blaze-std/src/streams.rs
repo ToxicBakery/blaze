@@ -28,7 +28,7 @@ use crate::{
 
 /// What [`Streams::handler`] takes: what was sent on a stream to an origin in, the peer's
 /// reply added to the bytes out.
-pub type StreamHandler = dyn Fn(&Cx, &Origin, &[u8], &mut Bytes<'_>) -> Result<(), Stopped> + Send + Sync;
+pub type StreamHandler = dyn Fn(&Cx, &Origin, &[u8], &mut Bytes<'_>) -> Result<(), Stopped> + Send + Sync + 'static;
 
 /// The simulated host's streams ([`crate::Io::streams`]).
 #[derive(Debug, Default)]

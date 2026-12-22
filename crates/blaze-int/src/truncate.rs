@@ -259,7 +259,8 @@ impl Cast<u128, u64> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: u128) -> u64 {
-        u64::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        let [b0, b1, b2, b3, b4, b5, b6, b7, _, _, _, _, _, _, _, _] = x.to_le_bytes();
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
     }
 }
 
@@ -390,11 +391,22 @@ impl Truncate<u16> for usize {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
 impl Cast<usize, u32> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: usize) -> u32 {
-        u32::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        let [b0, b1, b2, b3, _, _, _, _] = x.to_le_bytes();
+        u32::from_le_bytes([b0, b1, b2, b3])
+    }
+}
+
+#[cfg(target_pointer_width = "32")]
+impl Cast<usize, u32> {
+    /// The low bits of the source, on purpose.
+    #[inline(always)]
+    pub const fn truncate(x: usize) -> u32 {
+        u32::from_le_bytes(x.to_le_bytes())
     }
 }
 

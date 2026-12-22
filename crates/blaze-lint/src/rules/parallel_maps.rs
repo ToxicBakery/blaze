@@ -51,37 +51,37 @@ pub(crate) const MAX_ENTRIES: usize = 64;
 const MAX_WRAPPER_DEPTH: usize = 4;
 
 pub(crate) const MAP_SET_TYPES: &[&str] = &[
-    "Map",
-    "Set",
-    "OrderMap",
-    "OrderSet",
+    "BTreeMap",
     "BTreeSet",
     "ByHash",
-    "HashMap",
-    "BTreeMap",
-    "UnmanagedMap",
     "FrameMap",
-    "HashSet",
-    "UnmanagedSet",
     "FrameSet",
+    "HashMap",
+    "HashSet",
+    "Map",
+    "OrderMap",
+    "OrderSet",
+    "Set",
+    "UnmanagedMap",
+    "UnmanagedSet",
 ];
 
 const TRANSPARENT_WRAPPERS: &[&str] = &[
-    "Option",
-    "RefCell",
+    "Arc",
+    "Box",
+    "CachePadded",
     "Cell",
+    "ManuallyDrop",
+    "MaybeUninit",
+    "Mutex",
     "OnceCell",
     "OnceLock",
-    "Box",
-    "Arc",
-    "Rc",
-    "Mutex",
-    "RwLock",
-    "RankedLock",
-    "MaybeUninit",
-    "ManuallyDrop",
+    "Option",
     "Pin",
-    "CachePadded",
+    "RankedLock",
+    "Rc",
+    "RefCell",
+    "RwLock",
 ];
 
 /// Fused single-pass entry point called on `struct` when `SAW_MAP_SET` is set.
@@ -250,14 +250,14 @@ pub(crate) fn extract_container_first_type_arg(
         }
         let close_angle = matching_angle_close(view, after_path).filter(|&close| close < to)?;
         let inner_arg = first_non_lifetime_generic_arg(view, after_path + 1, close_angle)?;
-        if containers.contains(&last_ident) {
+        if containers.binary_search(&last_ident).is_ok() {
             // Skip inferred `_` placeholder key/element types.
             if inner_arg.1 == inner_arg.0 + 1 && view.is_ident(inner_arg.0, "_") {
                 return None;
             }
             return Some(inner_arg);
         }
-        if TRANSPARENT_WRAPPERS.contains(&last_ident) {
+        if TRANSPARENT_WRAPPERS.binary_search(&last_ident).is_ok() {
             from = inner_arg.0;
             to = inner_arg.1;
             continue;

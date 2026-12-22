@@ -220,7 +220,7 @@ macro_rules! test {
             const PARAMS: &[$crate::grant::Param] =
                 &$crate::test::grants::<{ $crate::test::grant_count(SLOTS) }>(SLOTS);
             const SETUP: $crate::test::Setup =
-                $crate::test!(@setup $crate::test::Setup::DEFAULT ; $($arg)*).checked(PARAMS);
+                $crate::__bstd_test_impl!(@setup $crate::test::Setup::DEFAULT ; $($arg)*).checked(PARAMS);
             $crate::test::Planned::of(&SETUP, PARAMS).drawing(&SETUP, $crate::test::drawn(SLOTS))
         };
         $(#[$meta])*
@@ -234,7 +234,7 @@ macro_rules! test {
             /// The test's manifest: what it takes, as data in the test binary.
             static MANIFEST: $crate::grant::Manifest = $crate::grant::Manifest::new(PARAMS);
             const SETUP_VALUE: $crate::test::Setup =
-                $crate::test!(@setup $crate::test::Setup::DEFAULT ; $($arg)*).checked(PARAMS);
+                $crate::__bstd_test_impl!(@setup $crate::test::Setup::DEFAULT ; $($arg)*).checked(PARAMS);
             /// What its grants start with, its seed and its faults left out: data in the binary.
             static SETUP: $crate::test::Setup = SETUP_VALUE;
             const PLANNED: $crate::test::Planned =
@@ -248,47 +248,52 @@ macro_rules! test {
                     setup: &SETUP,
                     planned: PLANNED,
                 },
-                $crate::test!(@body $cx : $cxty $(, $param : $ty)* ; $(-> $returns)? $body),
+                $crate::__bstd_test_impl!(@body $cx : $cxty $(, $param : $ty)* ; $(-> $returns)? $body),
             )
         }
     };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __bstd_test_impl {
     // Consume one setup argument at a time, in any order.
     (@setup $s:expr ;) => { $s };
     (@setup $s:expr ; cases = $n:literal $(, $($rest:tt)*)?) => {
-        $crate::test!(@setup $s.cases($n) ; $($($rest)*)?)
+        $crate::__bstd_test_impl!(@setup $s.cases($n) ; $($($rest)*)?)
     };
     (@setup $s:expr ; kept $(, $($rest:tt)*)?) => {
-        $crate::test!(@setup $s.kept(
+        $crate::__bstd_test_impl!(@setup $s.kept(
             ::core::include_str!(::core::concat!(::core::env!("CARGO_MANIFEST_DIR"), "/sim-kept.tapes")),
             ::core::env!("CARGO_PKG_NAME"),
         ) ; $($($rest)*)?)
     };
     (@setup $s:expr ; real $(, $($rest:tt)*)?) => {
-        $crate::test!(@setup $s.real() ; $($($rest)*)?)
+        $crate::__bstd_test_impl!(@setup $s.real() ; $($($rest)*)?)
     };
     (@setup $s:expr ; seed = $seed:literal $(, $($rest:tt)*)?) => {
-        $crate::test!(@setup $s.seed($seed) ; $($($rest)*)?)
+        $crate::__bstd_test_impl!(@setup $s.seed($seed) ; $($($rest)*)?)
     };
     (@setup $s:expr ; without($($fault:ident),+ $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::test!(@setup $s $(.without($crate::test::Fault::$fault))+ ; $($($rest)*)?)
+        $crate::__bstd_test_impl!(@setup $s $(.without($crate::test::Fault::$fault))+ ; $($($rest)*)?)
     };
     (@setup $s:expr ; env($($var:ident = $value:literal),* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::test!(@setup $s.env(&[$($crate::test::Var::new(::core::stringify!($var), $value)),*]) ; $($($rest)*)?)
+        $crate::__bstd_test_impl!(@setup $s.env(&[$($crate::test::Var::new(::core::stringify!($var), $value)),*]) ; $($($rest)*)?)
     };
     (@setup $s:expr ; args($($arg:literal),* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::test!(@setup $s.args(&[$($arg),*]) ; $($($rest)*)?)
+        $crate::__bstd_test_impl!(@setup $s.args(&[$($arg),*]) ; $($($rest)*)?)
     };
     (@setup $s:expr ; input = $bytes:expr $(, $($rest:tt)*)?) => {
-        $crate::test!(@setup $s.input($bytes) ; $($($rest)*)?)
+        $crate::__bstd_test_impl!(@setup $s.input($bytes) ; $($($rest)*)?)
     };
     (@setup $s:expr ; $grant:ident = files($($path:literal => $content:expr),* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::test!(@setup $s.files(::core::stringify!($grant), &[$($crate::test::File::new($path, $content)),*]) ; $($($rest)*)?)
+        $crate::__bstd_test_impl!(@setup $s.files(::core::stringify!($grant), &[$($crate::test::File::new($path, $content)),*]) ; $($($rest)*)?)
     };
     (@setup $s:expr ; $grant:ident = connect($at:literal) $(, $($rest:tt)*)?) => {
-        $crate::test!(@setup $s.net(::core::stringify!($grant), $at, false) ; $($($rest)*)?)
+        $crate::__bstd_test_impl!(@setup $s.net(::core::stringify!($grant), $at, false) ; $($($rest)*)?)
     };
     (@setup $s:expr ; $grant:ident = listen($at:literal) $(, $($rest:tt)*)?) => {
-        $crate::test!(@setup $s.net(::core::stringify!($grant), $at, true) ; $($($rest)*)?)
+        $crate::__bstd_test_impl!(@setup $s.net(::core::stringify!($grant), $at, true) ; $($($rest)*)?)
     };
     (@setup $s:expr ; $($other:tt)*) => {
         ::core::compile_error!(::core::concat!(

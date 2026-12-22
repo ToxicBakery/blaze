@@ -1395,7 +1395,7 @@ pub(crate) struct StreamFindings {
 
 impl StreamFindings {
     fn new() -> Self {
-        Self { refused: None, by_rule: [const { Vec::new() }; STREAM_TEMPLATES.len()] }
+        Self { refused: None, by_rule: core::array::from_fn(|_| Vec::new()) }
     }
 
     #[inline]

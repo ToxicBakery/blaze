@@ -17,32 +17,38 @@
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __fields {
-    ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*]) => {
-        $crate::$done!(@site $site [$($n),*] [$($v),*] [])
+    (@ span $site:tt [$($n:expr),*] [$($v:expr),*]) => {
+        $crate::__span!(@site $site [$($n),*] [$($v),*] [])
     };
-    ($done:ident $site:tt $ns:tt $vs:tt , $($rest:tt)*) => {
-        $crate::__fields!($done $site $ns $vs $($rest)*)
+    (@ event $site:tt [$($n:expr),*] [$($v:expr),*]) => {
+        $crate::__event!(@site $site [$($n),*] [$($v),*] [])
     };
-    ($done:ident $site:tt $ns:tt $vs:tt $message:literal $($args:tt)*) => {
-        $crate::$done!(@site $site $ns $vs [$message $($args)*])
+    (@ $done:ident $site:tt $ns:tt $vs:tt , $($rest:tt)*) => {
+        $crate::__fields!(@ $done $site $ns $vs $($rest)*)
     };
-    ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*] $k:ident = % $e:expr $(, $($rest:tt)*)?) => {
-        $crate::__fields!($done $site [$($n,)* ::core::stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Display(&$e))] $($($rest)*)?)
+    (@ span $site:tt $ns:tt $vs:tt $message:literal $($args:tt)*) => {
+        $crate::__span!(@site $site $ns $vs [$message $($args)*])
     };
-    ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*] $k:ident = ? $e:expr $(, $($rest:tt)*)?) => {
-        $crate::__fields!($done $site [$($n,)* ::core::stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Debug(&$e))] $($($rest)*)?)
+    (@ event $site:tt $ns:tt $vs:tt $message:literal $($args:tt)*) => {
+        $crate::__event!(@site $site $ns $vs [$message $($args)*])
     };
-    ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*] $k:ident = $e:expr $(, $($rest:tt)*)?) => {
-        $crate::__fields!($done $site [$($n,)* ::core::stringify!($k)] [$($v,)* $crate::ToValue::to_value(&$e)] $($($rest)*)?)
+    (@ $done:ident $site:tt [$($n:expr),*] [$($v:expr),*] $k:ident = % $e:expr $(, $($rest:tt)*)?) => {
+        $crate::__fields!(@ $done $site [$($n,)* ::core::stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Display(&$e))] $($($rest)*)?)
     };
-    ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*] % $k:ident $(, $($rest:tt)*)?) => {
-        $crate::__fields!($done $site [$($n,)* ::core::stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Display(&$k))] $($($rest)*)?)
+    (@ $done:ident $site:tt [$($n:expr),*] [$($v:expr),*] $k:ident = ? $e:expr $(, $($rest:tt)*)?) => {
+        $crate::__fields!(@ $done $site [$($n,)* ::core::stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Debug(&$e))] $($($rest)*)?)
     };
-    ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*] ? $k:ident $(, $($rest:tt)*)?) => {
-        $crate::__fields!($done $site [$($n,)* ::core::stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Debug(&$k))] $($($rest)*)?)
+    (@ $done:ident $site:tt [$($n:expr),*] [$($v:expr),*] $k:ident = $e:expr $(, $($rest:tt)*)?) => {
+        $crate::__fields!(@ $done $site [$($n,)* ::core::stringify!($k)] [$($v,)* $crate::ToValue::to_value(&$e)] $($($rest)*)?)
     };
-    ($done:ident $site:tt [$($n:expr),*] [$($v:expr),*] $k:ident $(, $($rest:tt)*)?) => {
-        $crate::__fields!($done $site [$($n,)* ::core::stringify!($k)] [$($v,)* $crate::ToValue::to_value(&$k)] $($($rest)*)?)
+    (@ $done:ident $site:tt [$($n:expr),*] [$($v:expr),*] % $k:ident $(, $($rest:tt)*)?) => {
+        $crate::__fields!(@ $done $site [$($n,)* ::core::stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Display(&$k))] $($($rest)*)?)
+    };
+    (@ $done:ident $site:tt [$($n:expr),*] [$($v:expr),*] ? $k:ident $(, $($rest:tt)*)?) => {
+        $crate::__fields!(@ $done $site [$($n,)* ::core::stringify!($k)] [$($v,)* ::core::option::Option::Some($crate::Value::Debug(&$k))] $($($rest)*)?)
+    };
+    (@ $done:ident $site:tt [$($n:expr),*] [$($v:expr),*] $k:ident $(, $($rest:tt)*)?) => {
+        $crate::__fields!(@ $done $site [$($n,)* ::core::stringify!($k)] [$($v,)* $crate::ToValue::to_value(&$k)] $($($rest)*)?)
     };
 }
 
@@ -108,16 +114,16 @@ macro_rules! __event {
 #[macro_export]
 macro_rules! span {
     (target: $target:expr, parent: $parent:expr, $level:expr, $name:literal $($rest:tt)*) => {
-        $crate::__fields!(__span ($target, $crate::Parent::of($parent), $level, $name) [] [] $($rest)*)
+        $crate::__fields!(@span ($target, $crate::Parent::of($parent), $level, $name) [] [] $($rest)*)
     };
     (target: $target:expr, $level:expr, $name:literal $($rest:tt)*) => {
-        $crate::__fields!(__span ($target, $crate::Parent::Current, $level, $name) [] [] $($rest)*)
+        $crate::__fields!(@span ($target, $crate::Parent::Current, $level, $name) [] [] $($rest)*)
     };
     (parent: $parent:expr, $level:expr, $name:literal $($rest:tt)*) => {
-        $crate::__fields!(__span (::core::module_path!(), $crate::Parent::of($parent), $level, $name) [] [] $($rest)*)
+        $crate::__fields!(@span (::core::module_path!(), $crate::Parent::of($parent), $level, $name) [] [] $($rest)*)
     };
     ($level:expr, $name:literal $($rest:tt)*) => {
-        $crate::__fields!(__span (::core::module_path!(), $crate::Parent::Current, $level, $name) [] [] $($rest)*)
+        $crate::__fields!(@span (::core::module_path!(), $crate::Parent::Current, $level, $name) [] [] $($rest)*)
     };
 }
 
@@ -126,16 +132,16 @@ macro_rules! span {
 #[macro_export]
 macro_rules! event {
     (target: $target:expr, parent: $parent:expr, $level:expr, $($rest:tt)+) => {
-        $crate::__fields!(__event ($target, $crate::Parent::of($parent), $level) [] [] $($rest)+)
+        $crate::__fields!(@event ($target, $crate::Parent::of($parent), $level) [] [] $($rest)+)
     };
     (target: $target:expr, $level:expr, $($rest:tt)+) => {
-        $crate::__fields!(__event ($target, $crate::Parent::Current, $level) [] [] $($rest)+)
+        $crate::__fields!(@event ($target, $crate::Parent::Current, $level) [] [] $($rest)+)
     };
     (parent: $parent:expr, $level:expr, $($rest:tt)+) => {
-        $crate::__fields!(__event (::core::module_path!(), $crate::Parent::of($parent), $level) [] [] $($rest)+)
+        $crate::__fields!(@event (::core::module_path!(), $crate::Parent::of($parent), $level) [] [] $($rest)+)
     };
     ($level:expr, $($rest:tt)+) => {
-        $crate::__fields!(__event (::core::module_path!(), $crate::Parent::Current, $level) [] [] $($rest)+)
+        $crate::__fields!(@event (::core::module_path!(), $crate::Parent::Current, $level) [] [] $($rest)+)
     };
 }
 

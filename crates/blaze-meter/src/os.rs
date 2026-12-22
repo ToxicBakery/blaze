@@ -103,21 +103,21 @@ mod perf {
     static GROUP: Cell<Option<Result<PerfCounters, Errno>>> = Cell::new(None);
 
     pub(super) fn read() -> (Reading, Reading) {
-        let group = match GROUP.take() {
+        let group: Result<PerfCounters, Errno> = match GROUP.take() {
             Some(group) => group,
             None => loop {
                 match perf_counters_open() {
                     Err(Errno::Intr) => {}
-                    Err(errno) => break Err(errno),
-                    Ok(counters) => break Ok(counters),
+                    Err(errno) => break Result::<PerfCounters, Errno>::Err(errno),
+                    Ok(counters) => break Result::<PerfCounters, Errno>::Ok(counters),
                 }
             },
         };
-        let counts = group.and_then(|counters| loop {
+        let counts: Result<(PerfCounters, (u64, u64)), Errno> = group.and_then(|counters| loop {
             match perf_counters_read(counters.instructions.fd()) {
                 Err(Errno::Intr) => {}
-                Err(errno) => break Err(errno),
-                Ok(pair) => break Ok((counters, pair)),
+                Err(errno) => break Result::<(PerfCounters, (u64, u64)), Errno>::Err(errno),
+                Ok(pair) => break Result::<(PerfCounters, (u64, u64)), Errno>::Ok((counters, pair)),
             }
         });
         match counts {
