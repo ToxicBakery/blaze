@@ -369,11 +369,35 @@ pub(crate) fn listed_workspace_with_dirs<'a>(
     let entries = list_files(root, folder, true, alloc, |path| {
         path.contains('/') || names.binary_search_by(|(name, _)| name.as_slice().cmp(path.as_bytes())).is_ok()
     })?;
-    // A native process can read a link's spelling or descend through a directory
-    // link. Neither observation is represented by a file digest at the link name.
+    // Allow regular-file symlinks whose canonical target stays inside the workspace root.
+    // Reject directory symlinks, broken symlinks, links that escape, and special files.
+    let mut ws_real: Option<std::path::PathBuf> = None;
     for entry in &entries {
-        if !matches!(entry.kind, bstd::fs::EntryKind::Dir | bstd::fs::EntryKind::File) {
-            return Err(failed(format!("cannot certify workspace entry {} ({:?})", entry.name, entry.kind)));
+        match entry.kind {
+            bstd::fs::EntryKind::Dir | bstd::fs::EntryKind::File => {}
+            bstd::fs::EntryKind::Link => {
+                let root_canon = match &ws_real {
+                    Some(path) => path,
+                    None => {
+                        let resolved = Path::new(folder).canonicalize().map_err(|e| {
+                            failed(format!("cannot resolve workspace root {folder}: {e}"))
+                        })?;
+                        ws_real.insert(resolved)
+                    }
+                };
+                let target = root_canon.join(&entry.name).canonicalize().map_err(|_| {
+                    failed(format!("cannot certify workspace entry {} ({:?})", entry.name, entry.kind))
+                })?;
+                let meta = std::fs::metadata(&target).map_err(|_| {
+                    failed(format!("cannot certify workspace entry {} ({:?})", entry.name, entry.kind))
+                })?;
+                if !target.starts_with(root_canon) || !meta.is_file() {
+                    return Err(failed(format!("cannot certify workspace entry {} ({:?})", entry.name, entry.kind)));
+                }
+            }
+            bstd::fs::EntryKind::Gone | bstd::fs::EntryKind::Other | bstd::fs::EntryKind::Unknown => {
+                return Err(failed(format!("cannot certify workspace entry {} ({:?})", entry.name, entry.kind)));
+            }
         }
     }
     Ok(entries)
@@ -891,6 +915,30 @@ mod stored_tests {
         let entries = super::listed_workspace_with_dirs(&dir, &out, &tree, alloc).required("direct subtree");
         assert_eq!(entries[0].name, "nested");
         std::os::unix::fs::symlink("nested", checkout.join("alias")).required("link");
+        assert!(super::listed_workspace_with_dirs(&dir, &out, &tree, alloc).is_err());
+        std::fs::remove_dir_all(root).required("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coarse_workspace_reads_allow_internal_file_links_and_refuse_escapes() {
+        use crate::script_sandbox::{RealRoot, Tree, answer_now};
+        let (root, out, _) = folders("workspace-file-link");
+        let checkout = root.join("out");
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, b"outside").required("outside file");
+        std::fs::write(checkout.join("LICENSE"), b"mit").required("root file");
+        std::fs::create_dir_all(checkout.join("crates/pkg")).required("pkg dir");
+        std::os::unix::fs::symlink("../../LICENSE", checkout.join("crates/pkg/LICENSE")).required("internal link");
+        let tree = Tree::Dir(RealRoot::resolve(&checkout).required("workspace"));
+        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).required("fs root");
+        let dir = crate::record::subdir_for_abs(&fs_root, &out).required("workspace dir");
+        let alloc = blaze_own::testing::heap().alloc();
+        let entries = super::listed_workspace_with_dirs(&dir, &out, &tree, alloc).required("internal file link");
+        assert!(entries.iter().any(|e| e.name == "crates/pkg/LICENSE"));
+        let digest = answer_now(&tree, "file:crates/pkg/LICENSE").required("certified file link");
+        assert!(digest.is_some());
+        std::os::unix::fs::symlink(&outside, checkout.join("crates/pkg/escape")).required("escape link");
         assert!(super::listed_workspace_with_dirs(&dir, &out, &tree, alloc).is_err());
         std::fs::remove_dir_all(root).required("cleanup");
     }

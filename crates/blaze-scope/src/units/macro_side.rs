@@ -105,8 +105,11 @@ pub(super) fn add_macro_side<'a>(
 ) -> Result<(), UnitsError<'a>> using alloc: Alloc<'a> {
     let units = graph.units.as_slice();
     let mut macros = guard(Vec::new(), alloc);
+    // Place only `UnitKind::ProcMacro` on `Side::Macro` (`wasm32-wasip1`). A proc-macro
+    // crate's unit test harness (`UnitKind::Test { bin: None }`) runs on the host target
+    // and keeps the host `std` (such as `std::os::unix`) and `cfg` atoms.
     for (at, u) in units.iter().enumerate() {
-        if at_of[at] != usize::MAX && macro_crates.is_macro_crate(u) && members.contains_key(&u.package) {
+        if at_of[at] != usize::MAX && u.kind == UnitKind::ProcMacro && members.contains_key(&u.package) {
             macros.0.push(at);
         }
     }

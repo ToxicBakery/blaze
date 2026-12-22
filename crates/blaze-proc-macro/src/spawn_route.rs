@@ -490,7 +490,7 @@ impl Files for SpawnFiles<'_> {
 /// `/package/.`, or `sub/..` are not spuriously refused.
 pub(crate) fn same_guest_dir(cwd_override: &str, mount: &str) -> bool {
     const MAX_PARTS: usize = 64;
-    fn push_parts<'a>(path: &'a str, out: &mut [&'a str; MAX_PARTS], len: &mut usize) -> bool {
+    fn push_parts<'a>(path: &'a str, out: &mut [&'a str], len: &mut usize) -> bool {
         for seg in path.split('/') {
             if seg.is_empty() || seg == "." {
                 continue;

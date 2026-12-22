@@ -2216,7 +2216,8 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     core::mem::swap(&mut base_tables.calls, &mut low.tables.calls);
     core::mem::swap(&mut base_tables.enums, &mut low.tables.enums);
     let run = Run::with_tables_in(set, prepares, low.tables, alloc);
-    let both_files = Lock::new("names.both_files", GuardedVec::new_in(alloc));
+    let empty_both_files: GuardedVec<'a, Loc> = GuardedVec::new_in(alloc);
+    let both_files: Lock<GuardedVec<'a, Loc>> = Lock::new("names.both_files", empty_both_files);
     let mut done;
     let added_externs: GuardedVec<'a, (&'a str, ItemKey)>;
     let final_macro_use: Option<blaze_surface::MacroUsePrelude<'a, &'a str>>;
@@ -3719,15 +3720,17 @@ fn root_record_of<'a>(
     if let Some(name) = plan.injected.filter(|name| {
         input.edition == Edition::E2015 || (!attrs.no_implicit_prelude && !root_binds_type(&root_decls.0, name))
     }) {
-        with alloc = alloc {
-            root_decls.0.extern_crates.push(ExternCrateDecl {
-                target: ExternTarget::Dep(name),
-                rename: Rename::Same,
-                vis: WrittenVis::Private,
-                macro_use: blaze_surface::MacroUse::None,
-                pos: 0,
-            });
-        }
+        root_decls.with_mut(|decls, decls_alloc| {
+            with alloc = decls_alloc {
+                decls.extern_crates.push(ExternCrateDecl {
+                    target: ExternTarget::Dep(name),
+                    rename: Rename::Same,
+                    vis: WrittenVis::Private,
+                    macro_use: blaze_surface::MacroUse::None,
+                    pos: 0,
+                });
+            }
+        });
     }
     let root_input = RootInput {
         krate: input.key,
@@ -4405,7 +4408,6 @@ fn root_plan<'a>(
     bump: Bump<'a>,
 ) -> Result<RootPlan<'a, 'a>, NamesError<'a>> {
     let alloc = bump.alloc();
-    let unit = graph.get(id).ok_or(NamesError::NotResolved { krate })?;
     let externs = graph.try_externs(id, attrs).ok_or(NamesError::NotResolved { krate })?;
     notes.extend(externs.dropped.iter().map(|d| NamesNote::ExternDropped { krate, name: d.name, why: d.why }));
     let root_of = |c: CrateId| built.at(c.index()).map(|f| (f.key(), f.root()));
@@ -4426,10 +4428,17 @@ fn root_plan<'a>(
         deps.push(blaze_surface::Dep { name: d.name, krate: dep, root });
     }
     let macro_use = externs.macro_use.and_then(|c| root_of(c).map(|it| it.1));
-    // Blaze still injects the root item `extern crate std` without importing
-    // its macros. Only Rust's `#![no_std]` switches the item to `core`.
-    let cap_prelude = unit.implicit.std.blaze_edition().filter(|edition| edition.forces_cap_prelude());
-    let injected = externs.std_prelude.map(|_| if attrs.no_std && cap_prelude.is_none() { "core" } else { "std" });
+    // Blaze injects the root item `extern crate std` when `bstd` supplies the prelude.
+    // A `#![no_std]` crate with `core` as its prelude injects `extern crate core`.
+    let injected = externs.std_prelude.map(|p| {
+        if Some(p.krate) == graph.sysroot().bstd {
+            "std"
+        } else if attrs.no_std {
+            "core"
+        } else {
+            "std"
+        }
+    });
     let prelude = externs.std_prelude.map(|p| {
         let mut why = GuardedString::new_in(alloc);
         let Some(other) = built.at(p.krate.index()) else {
@@ -10212,6 +10221,107 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
         }
         let fits = solve(512 << 20).expect("the same crate with a 512 MiB arena solves");
         assert_eq!(&*fits, &*serial_items, "the parallel solve names what the serial one does");
+    }
+
+    #[test]
+    fn parallel_root_extern_crate_injection_uses_decls_allocator() {
+        let holder_root = Root::new(RootOpts::TEST_ARENA).expect("fixture holder root");
+        let h_alloc = holder_root.alloc();
+        let file_entries = [
+            ("/std/src/lib.rs", "#![no_core]\npub mod prelude { pub mod rust_2021 {} }\n"),
+            ("/pkg/src/lib.rs", "mod m0; mod m1; mod m2; mod m3; mod m4; mod m5; mod m6; mod m7;\n"),
+            ("/pkg/src/m0.rs", "pub struct S0;\n"),
+            ("/pkg/src/m1.rs", "pub struct S1;\n"),
+            ("/pkg/src/m2.rs", "pub struct S2;\n"),
+            ("/pkg/src/m3.rs", "pub struct S3;\n"),
+            ("/pkg/src/m4.rs", "pub struct S4;\n"),
+            ("/pkg/src/m5.rs", "pub struct S5;\n"),
+            ("/pkg/src/m6.rs", "pub struct S6;\n"),
+            ("/pkg/src/m7.rs", "pub struct S7;\n"),
+        ];
+        let sources = FixtureSources(&file_entries);
+        let std_input = CrateInput {
+            name: "std",
+            key: CrateItemKey(ContentId::of("blaze-scope parallel std inject", b"std")),
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/std/src/lib.rs",
+            shown_from: "/std",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            #[cfg(feature = "build-script")]
+            script: None,
+        };
+        let pkg_input = CrateInput {
+            name: "pkg",
+            key: CrateItemKey(ContentId::of("blaze-scope parallel std inject", b"pkg")),
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/pkg/src/lib.rs",
+            shown_from: "/pkg",
+            features: &[],
+            deps: &[("std", CrateId(0))],
+            cfg: &[],
+            #[cfg(feature = "build-script")]
+            script: None,
+        };
+        let sysroot = Sysroot { std: Some(CrateId(0)), ..Sysroot::default() };
+
+        let std_frame = Frame::new(Tag::Nameres).expect("std frame");
+        let std_erased = Erased::new(&std_frame);
+        let std_bump = std_erased.bump();
+        let std_done = resolve_crate_verified_with(
+            &std_input,
+            &[],
+            Sysroot::default(),
+            &sources,
+            0,
+            &Serial,
+            Prepares::new_in(std_bump),
+            ResolveOpts::default(),
+            std_bump,
+        )
+        .expect("std resolve");
+
+        let serial_frame = Frame::new(Tag::Nameres).expect("serial frame");
+        let serial_erased = Erased::new(&serial_frame);
+        let serial_bump = serial_erased.bump();
+        let serial_done = resolve_crate_verified_with(
+            &pkg_input,
+            &[std_done.record],
+            sysroot,
+            &sources,
+            1,
+            &Serial,
+            Prepares::new_in(serial_bump),
+            ResolveOpts { write_inner: false, parallel_bump: None, par_workers: 1 },
+            serial_bump,
+        )
+        .expect("serial resolve");
+
+        let shared = with alloc = h_alloc {
+            guard(blaze_own::cap::Box::new(SharedBump::new(64 << 20, Tag::Nameres).expect("shared arena")), h_alloc)
+        };
+        let par_bump = Bump::of(&*shared.0);
+        let par_frame = Frame::new(Tag::Nameres).expect("par frame");
+        let par_erased = Erased::new(&par_frame);
+        let par_local = par_erased.bump();
+        let par = ThreadPar::new(4);
+        let par_done = resolve_crate_verified_with(
+            &pkg_input,
+            &[std_done.record],
+            sysroot,
+            &sources,
+            1,
+            &par,
+            Prepares::new_in(par_bump),
+            ResolveOpts { write_inner: false, parallel_bump: Some(par_bump), par_workers: 4 },
+            par_local,
+        )
+        .expect("parallel resolve with implicit extern crate std");
+        assert!(par.map_calls.load(Ordering::Relaxed) >= 1, "parallel lower wave ran");
+        assert_eq!(par_done.record, serial_done.record, "parallel and serial root records agree");
     }
 
     #[test]

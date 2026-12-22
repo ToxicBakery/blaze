@@ -471,8 +471,17 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         let (macro_use, std_prelude) = if attrs.no_core {
             (None, None)
         } else if let Some(blaze) = blaze {
-            let path = not_self(sys.bstd).map(|krate| PreludePath { krate, path: [word("prelude"), word(blaze.prelude())] });
-            (None, path)
+            if let Some(krate) = not_self(sys.bstd) {
+                (None, Some(PreludePath { krate, path: [word("prelude"), word(blaze.prelude())] }))
+            } else if sys.bstd.is_some() && attrs.no_std {
+                // A `#![no_std]` crate built into `bstd` cannot import `bstd` without a cycle.
+                // Give it `core` for `macro_use` and the syntax-edition prelude.
+                let injected = prelude.iter().find(|d| d.name == word("core")).map(|d| d.krate);
+                let path = injected.map(|krate| PreludePath { krate, path: [word("prelude"), word(rust_prelude(c.edition))] });
+                (injected, path)
+            } else {
+                (None, None)
+            }
         } else {
             // The injected `#[macro_use] extern crate std;` (`core` under `#![no_std]`) names
             // its crate as every `extern crate` does, by the extern prelude's entry of that name.

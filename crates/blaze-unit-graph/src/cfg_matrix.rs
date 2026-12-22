@@ -154,7 +154,7 @@ impl OwnedCfgAtom {
         let mut atom = Scoped::new(Self { name, value: None }, alloc);
         if let Some(value) = spec.value {
             let value = CapString::try_from_str(value)?;
-            blaze_own::replace_linear(&mut atom.value, Some(value)).drop_with(alloc);
+            blaze_own::replace_linear(&mut atom.get_mut().value, Some(value)).drop_with(alloc);
         }
         Ok(atom.into_inner())
     }
@@ -656,7 +656,7 @@ using alloc: Alloc<'a>
         trail_lim: CapVec::new(),
         learnt: CapVec::new(),
     }, alloc);
-    solve_with_scratch(cnf, assumptions, fuel, &mut scratch)
+    solve_with_scratch(cnf, assumptions, fuel, scratch.get_mut())
 }
 
 struct SolverScratch {
@@ -1360,7 +1360,7 @@ using alloc: Alloc<'a>
         unreachable_cfgs: CapVec::new(),
         pruned_count: 0,
     }, alloc);
-    fill_plan(atoms, constraints, fuel, universe, &mut scratch, &mut plan)?;
+    fill_plan(atoms, constraints, fuel, universe, scratch.get_mut(), plan.get_mut())?;
     Ok(plan)
 }
 
@@ -1682,7 +1682,7 @@ mod tests {
             let key = CfgAtomSpec::pair("key", decoded.as_str());
             let constraints = CfgConstraints { branches: &[expr.as_str(), nested.as_str()], ..CfgConstraints::EMPTY };
             let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&[], &constraints, 100_000), "decoded values at and above 16 KiB"), alloc);
-            let slices = plan.slices.as_slice();
+            let slices = plan.get().slices.as_slice();
             let covered = slices.iter().try_fold(false, |found, s| s.satisfies(expr.as_str()).map(|hit| found || hit));
             let has_key = slices.iter().any(|s| s.has_atom(key));
             let agrees = slices.iter().all(|s| s.satisfies(nested.as_str()) == Ok(s.has_atom(key)));
@@ -1708,13 +1708,13 @@ mod tests {
             let decoded = ["a\"b", "a\"b", "a\nb", "a\nb", "\tA☃", "ab"];
             let constraints = CfgConstraints { branches: &branches, ..CfgConstraints::EMPTY };
             let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&[], &constraints, 100_000), "decoded branches"), alloc);
-            let dead = plan.unreachable_cfgs.len();
+            let dead = plan.get().unreachable_cfgs.len();
             let failed = branches.iter().zip(decoded).enumerate().position(|(i, (&expr, value))| {
                 let spec = CfgAtomSpec::pair("key", value);
                 let Ok(index) = u32::try_from(i) else { return true };
-                !plan.covers_branch(index)
-                    || !plan.slices.as_slice().iter().any(|slice| slice.has_atom(spec))
-                    || plan.slices.as_slice().iter().any(|slice| slice.satisfies(expr) != Ok(slice.has_atom(spec)))
+                !plan.get().covers_branch(index)
+                    || !plan.get().slices.as_slice().iter().any(|slice| slice.has_atom(spec))
+                    || plan.get().slices.as_slice().iter().any(|slice| slice.satisfies(expr) != Ok(slice.has_atom(spec)))
             });
             assert_eq!(dead, 0);
             assert_eq!(failed, None, "first incorrect decoded branch");
@@ -1740,11 +1740,11 @@ mod tests {
                 ..CfgConstraints::EMPTY
             };
             let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&[key], &constraints, 100_000), "escaped implication"), alloc);
-            let covered = plan.covers_branch(0);
+            let covered = plan.get().covers_branch(0);
             let [escaped, contradiction, missing] = branches;
-            let dead = plan.unreachable_cfgs.as_slice().iter().map(|cfg| cfg.expr.as_str()).eq([contradiction, missing]);
-            let negative = plan.slices.as_slice().iter().any(|slice| !slice.has_atom(key));
-            let valid = plan.slices.as_slice().iter().all(|slice| {
+            let dead = plan.get().unreachable_cfgs.as_slice().iter().map(|cfg| cfg.expr.as_str()).eq([contradiction, missing]);
+            let negative = plan.get().slices.as_slice().iter().any(|slice| !slice.has_atom(key));
+            let valid = plan.get().slices.as_slice().iter().all(|slice| {
                 slice.satisfies(escaped) == Ok(slice.has_atom(key))
                     && (!slice.has_atom(key) || (slice.has_atom(required) && slice.atoms.len() == 2))
             });
@@ -1791,10 +1791,10 @@ mod tests {
             };
 
             let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&atoms, &constraints, 100_000), "plan succeeds"), alloc);
-            let slices = plan.slices.as_slice();
+            let slices = plan.get().slices.as_slice();
             let count = slices.len();
-            let pruned = plan.pruned_count;
-            let dead = plan.unreachable_cfgs.len();
+            let pruned = plan.get().pruned_count;
+            let dead = plan.get().unreachable_cfgs.len();
             let invalid = slices.iter().position(|s| {
                 let os_count = usize::from(s.has_atom(linux))
                     + usize::from(s.has_atom(macos))
@@ -1804,7 +1804,7 @@ mod tests {
             let uncovered = branches.iter().enumerate().position(|(bi, &expr)| {
                 let Ok(index) = u32::try_from(bi) else { return true };
                 let hits = slices.iter().try_fold(false, |found, s| s.satisfies(expr).map(|hit| found || hit));
-                !plan.covers_branch(index) || hits != Ok(true)
+                !plan.get().covers_branch(index) || hits != Ok(true)
             });
             let one_sided = atoms.iter().position(|&atom| {
                 !slices.iter().any(|s| s.has_atom(atom)) || !slices.iter().any(|s| !s.has_atom(atom))
@@ -1849,10 +1849,10 @@ mod tests {
 
             {
                 let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&atoms, &constraints, 100_000), "plan succeeds"), alloc);
-                let dead = plan.unreachable_cfgs.as_slice().iter()
+                let dead = plan.get().unreachable_cfgs.as_slice().iter()
                     .map(|cfg| (cfg.branch_index, cfg.expr.as_str()))
                     .eq([(0, "all(unix, windows)"), (1, r#"all(target_os = "linux", target_os = "windows")"#)]);
-                let covered = [0, 1, 2, 3].map(|i| plan.covers_branch(i));
+                let covered = [0, 1, 2, 3].map(|i| plan.get().covers_branch(i));
                 assert!(dead);
                 assert_eq!(covered, [false, false, true, true]);
             }
@@ -1867,8 +1867,8 @@ mod tests {
             ];
             let constraints = CfgConstraints { branches: &branches, ..CfgConstraints::EMPTY };
             let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&[], &constraints, 100_000), "default slice"), alloc);
-            let dead = plan.unreachable_cfgs.len();
-            let only_default = matches!(plan.slices.as_slice(), [s] if s.covered_branches.as_slice() == &[3]);
+            let dead = plan.get().unreachable_cfgs.len();
+            let only_default = matches!(plan.get().slices.as_slice(), [s] if s.covered_branches.as_slice() == &[3]);
             assert_eq!(dead, 3);
             assert!(only_default);
         }
@@ -1912,7 +1912,7 @@ mod tests {
 
             let plan1 = Scoped::new(crate::must_ok(plan_cfg_matrix(&a1, &constraints, 100_000), "plan1"), alloc);
             let plan2 = Scoped::new(crate::must_ok(plan_cfg_matrix(&a2, &constraints, 100_000), "plan2"), alloc);
-            assert_eq!(*plan1, *plan2, "plan_cfg_matrix must be 100% deterministic across input orders");
+            assert_eq!(plan1.get(), plan2.get(), "plan_cfg_matrix must be 100% deterministic across input orders");
 
             match plan_cfg_matrix(&a1, &constraints, 1) {
                 Err(error) => assert_eq!(error, CfgMatrixError::FuelExhausted),

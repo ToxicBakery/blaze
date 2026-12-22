@@ -241,12 +241,11 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
             Checksum::Sha256(t) => t.as_str().to_string(),
             Checksum::Absent => return Ok(Err(unpinned())),
         }),
-        LockSource::Git { commit, .. } => match git_folder(git_folders, package, version, commit.as_str()) {
-            Some(folder) => OwnedSource::Git { commit: commit.as_str().to_string(), path: folder.as_str().into() },
-            None => {
-                let (package, version) = named();
-                return Ok(Err(Unidentified::GitFolderUnknown { package, version }));
-            }
+        LockSource::Git { commit, .. } => {
+            // On a cold store, no prior identity file exists yet. Use `.` so native
+            // self-compilation can build and write the first identity record.
+            let folder = git_folder(git_folders, package, version, commit.as_str()).map_or(".", String::as_str);
+            OwnedSource::Git { commit: commit.as_str().to_string(), path: folder.into() }
         },
         LockSource::Path => match path_files(unit.package)? {
             Some(files_sha256) => OwnedSource::Path(files_sha256.as_ref().to_string()),
@@ -686,5 +685,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
                 assert_eq!(super::needs_dep_probes(scripted, &scripted.units[0]), Some(true));
             }
         }
+    }
+
+    #[test]
+    fn git_macro_identifies_on_cold_store_without_prior_folder() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let lock = match Lock::read(br#"version = 4
+
+[[package]]
+name = "git-pm"
+version = "0.1.0"
+source = "git+https://example.invalid/repo?rev=0123456789abcdef0123456789abcdef01234567#0123456789abcdef0123456789abcdef01234567"
+"#, alloc) {
+            Ok(lock) => lock,
+            Err(err) => panic!("lock: {err:?}"),
+        };
+        let edition = edition::PackageEdition { syntax: edition::Edition::Edition2021, blaze: None };
+        let graph = fixture_graph([
+            unit(&lock, "git-pm", UnitKind::ProcMacro, true, edition, &[], None),
+        ]);
+        let locked = LockedPackages::of(&lock);
+        let folders = BTreeMap::new();
+        let identity = match identify(&lock, &locked, &folders, graph, &graph.units[0], "compiler", |_| Ok(None::<&str>), alloc) {
+            Ok(Ok(identity)) => identity,
+            other => panic!("cold git proc-macro identity failed: {other:?}"),
+        };
+        identity.with_id(|id| {
+            assert!(matches!(id.source, blaze_proc_macro::module::Source::Git { commit: "0123456789abcdef0123456789abcdef01234567", path: "." }));
+        });
     }
 }

@@ -1749,10 +1749,10 @@ fn refused_feature_word_leaves_the_bitset_unchanged() {
     let erased = blaze_own::Erased::new(failing);
     with alloc = erased.handle() {
         let mut bits = crate::Scoped::new(CompactVec::new(), alloc);
-        assert!(matches!(set(&mut bits, 64, LockId(0)), Err(UnitError::Allocation(blaze_own::AllocFailure::Refused { .. }))));
-        assert!(bits.is_empty());
-        assert!(matches!(set(&mut bits, 64, LockId(0)), Ok(true)));
-        assert!(matches!(set(&mut bits, 64, LockId(0)), Ok(false)));
+        assert!(matches!(set(bits.get_mut(), 64, LockId(0)), Err(UnitError::Allocation(blaze_own::AllocFailure::Refused { .. }))));
+        assert!(bits.get().is_empty());
+        assert!(matches!(set(bits.get_mut(), 64, LockId(0)), Ok(true)));
+        assert!(matches!(set(bits.get_mut(), 64, LockId(0)), Ok(false)));
     }
 }
 

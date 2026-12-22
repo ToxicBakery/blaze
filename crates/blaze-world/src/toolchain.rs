@@ -409,6 +409,11 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             } else if krate.role == Role::Library && krate.lib == "test" {
                 // library/test/build.rs:10 emits `cargo:rustc-cfg=enable_unstable_features` on nightly.
                 &["enable_unstable_features"]
+            } else if krate.name == "libc"
+                && (triple == "x86_64-unknown-linux-gnu" || triple == "aarch64-unknown-linux-gnu")
+            {
+                // libc 0.2.190+ build.rs emits linux_time_bits64 on 64-bit Linux targets.
+                &["linux_time_bits64"]
             } else {
                 &[]
             };

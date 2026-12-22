@@ -162,13 +162,22 @@ use scoped::Scoped;
 // fallible operation. Only consuming the owner or dropping it empties the slot.
 mod scoped {
     use blaze_own::{Alloc, DropWith, take_option};
-    use core::ops::{Deref, DerefMut};
 
     pub(super) struct Scoped<'a, T: DropWith<Alloc<'a>>>(Option<T>, Alloc<'a>);
 
     impl<'a, T: DropWith<Alloc<'a>>> Scoped<'a, T> {
         pub(super) fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
             Self(Some(value), alloc)
+        }
+
+        pub(super) fn get(&self) -> &T {
+            let Some(value) = &self.0 else { unreachable!() };
+            value
+        }
+
+        pub(super) fn get_mut(&mut self) -> &mut T {
+            let Some(value) = &mut self.0 else { unreachable!() };
+            value
         }
 
         pub(super) fn into_inner(mut self) -> T {
@@ -182,22 +191,6 @@ mod scoped {
             if let Some(value) = take_option(&mut self.0) {
                 value.drop_with(self.1);
             }
-        }
-    }
-
-    impl<'a, T: DropWith<Alloc<'a>>> Deref for Scoped<'a, T> {
-        type Target = T;
-
-        fn deref(&self) -> &T {
-            let Some(value) = &self.0 else { unreachable!() };
-            value
-        }
-    }
-
-    impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Scoped<'a, T> {
-        fn deref_mut(&mut self) -> &mut T {
-            let Some(value) = &mut self.0 else { unreachable!() };
-            value
         }
     }
 }

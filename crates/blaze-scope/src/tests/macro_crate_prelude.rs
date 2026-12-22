@@ -164,10 +164,13 @@ fn a_proc_macro_test_harness_has_proc_macro_in_its_extern_prelude() {
         .find(|(_, c)| c.name == "proc_macro")
         .map(|(at, _)| at)
         .expect("the macro side's `proc_macro`");
-    for (krate, what) in [(pm, "the proc macro"), (pm_test, "its test harness")] {
-        assert!(crates.crates[krate].implicit.proc_macro, "{what} is a proc-macro crate's code");
-        assert!(crates.crates[krate].deps.iter().any(|&(name, to)| name == "proc_macro" && to == side_proc_macro), "{what} names the macro side's `proc_macro`");
-    }
+    let Some(target_proc_macro) = crates.sysroot.proc_macro.map(|id| id.index()) else {
+        panic!("target sysroot `proc_macro`");
+    };
+    assert!(crates.crates[pm].implicit.proc_macro, "the proc macro is a proc-macro crate");
+    assert!(crates.crates[pm].deps.iter().any(|&(name, to)| name == "proc_macro" && to == side_proc_macro));
+    assert!(crates.crates[pm_test].implicit.proc_macro, "its test harness also gets `proc_macro`");
+    assert!(!crates.macro_side(pm_test), "proc-macro test harness stays on host/target side");
     for (krate, what) in [(app, "app"), (app_test, "app's test harness")] {
         assert!(!crates.crates[krate].implicit.proc_macro, "{what} is no proc macro's code");
         assert!(crates.crates[krate].deps.iter().all(|&(name, _)| name != "proc_macro"), "{what} has no `proc_macro`");
@@ -178,7 +181,7 @@ fn a_proc_macro_test_harness_has_proc_macro_in_its_extern_prelude() {
         let inputs = crates.inputs();
         let names = resolve_crates(&inputs, crates.sysroot, &texts, &Serial, crate::tests::SyncFrame::leaked()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         assert_eq!(imported(&names, pm), Some(side_proc_macro), "`use proc_macro::TokenStream;` in the proc macro");
-        assert_eq!(imported(&names, pm_test), Some(side_proc_macro), "the same head in its test harness: pm-small's error gone");
+        assert_eq!(imported(&names, pm_test), Some(target_proc_macro), "test harness resolves host/target `proc_macro`");
         assert_eq!(imported(&names, app), None, "a plain library has no `proc_macro` in its extern prelude");
         assert_eq!(imported(&names, app_test), None, "nor has its test harness");
     }

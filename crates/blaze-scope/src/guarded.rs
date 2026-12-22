@@ -15,6 +15,14 @@ pub struct Guarded<'a, T: DropWith<Alloc<'a>>> {
 /// replace the allocator independently of the storage it must release.
 pub struct GuardedPair<'a, T>(pub(crate) T, pub(crate) Alloc<'a>);
 
+impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T> {
+    /// Mutates the guarded value together with its owning allocator.
+    pub(crate) fn with_mut<R>(&mut self, f: impl FnOnce(&mut T, Alloc<'a>) -> R) -> R {
+        let pair = &mut *self.pair;
+        f(&mut pair.0, pair.1)
+    }
+}
+
 impl<'a, T: DropWith<Alloc<'a>>> AsRef<T> for Guarded<'a, T> {
     fn as_ref(&self) -> &T {
         &self.0

@@ -467,30 +467,29 @@ fn every_owner_is_checked_on_the_side_it_is_built_for() {
     }
     let side_of = |owner: usize| check_side(&w, owner).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(side_of(pm), Side::Macro, "a member proc macro is checked on the macro side");
-    assert_eq!(side_of(harness), Side::Macro, "its library test harness is the same code, built for the macro side");
-    assert_eq!(w.crates[harness].side, Side::Macro, "the harness's row says Macro");
+    assert_eq!(side_of(harness), Side::Target, "proc-macro library test harness runs on host/target side");
+    assert_eq!(w.crates[harness].side, Side::Target, "the harness row says Target");
     assert_eq!(w.crates[pm].side, Side::Macro, "the proc macro's row says Macro");
-    assert!(w.crates[harness].input.deps.iter().all(|(_, d)| w.crates[*d].side == Side::Macro), "the list points the harness's edges at the macro side");
-    // The member proc macro and its harness: the side's cfg, and the side's build-script run.
-    for (code, test) in [(pm, false), (harness, true)] {
-        let c = &w.crates[code];
-        assert!(!c.input.cfg.contains(&("target_os", Some("macos"))), "`{}` has the macro side's cfg, not the host unit's: {:?}", c.input.name, c.input.cfg);
-        assert_eq!(c.input.cfg.contains(&("test", None)), test, "`test` is the harness's only: {:?}", c.input.cfg);
-        assert!(c.input.cfg.contains(&("proc_macro", None)) != test, "`proc_macro` is the proc macro's: {:?}", c.input.cfg);
-        let subject = crate::script_subject("pm", "0.1.0", Side::Macro, &[], a());
-        assert_eq!(c.input.features.contains(&"harness-only"), test);
-        assert_eq!(c.script, crate::Script::Read { subject }, "`{}` reads pm's build script run on the macro side", c.input.name);
-    }
-    // Resolver 2: `app`'s feature `f` of `reg` is the target side's only; the macro side has
-    // one `reg`, shared by every crate of it, without `f`.
+    assert!(w.crates[harness].input.deps.iter().all(|(_, d)| w.crates[*d].side == Side::Target), "the harness links host/target deps");
+    // The member proc macro keeps the macro side's cfg; its test harness keeps host cfg (such as target_os).
+    let pm_c = &w.crates[pm];
+    assert!(!pm_c.input.cfg.contains(&("target_os", Some("macos"))), "proc macro uses macro side cfg: {:?}", pm_c.input.cfg);
+    assert!(!pm_c.input.cfg.contains(&("test", None)));
+    assert!(pm_c.input.cfg.contains(&("proc_macro", None)));
+    assert_eq!(pm_c.script, crate::Script::Read { subject: crate::script_subject("pm", "0.1.0", Side::Macro, &[], a()) });
+    let harness_c = &w.crates[harness];
+    assert!(harness_c.input.cfg.contains(&("target_os", Some("macos"))), "proc-macro test harness keeps host target_os: {:?}", harness_c.input.cfg);
+    assert!(harness_c.input.cfg.contains(&("test", None)));
+    assert!(!harness_c.input.cfg.contains(&("proc_macro", None)));
+    assert!(harness_c.input.features.contains(&"harness-only"));
+    assert_eq!(harness_c.script, crate::Script::Read { subject: crate::script_subject("pm", "0.1.0", Side::Target, &[], a()) });
+    // Resolver 2: `app`'s feature `f` of `reg` stays on app's target `reg`, never on the host/macro `reg`.
     let regs: StdVec<usize> = (0..w.crates.len()).filter(|c| w.crates[*c].input.name == "reg").collect();
-    assert_eq!(regs.len(), 2, "one `reg` per side: {regs:?}");
-    for &r in regs.iter() {
-        let has_f = w.crates[r].input.features.contains(&"f") && w.crates[r].input.cfg.contains(&("feature", Some("f")));
-        assert_eq!(has_f, w.crates[r].side == Side::Target, "`reg` on {:?}: feature `f` iff the target's", w.crates[r].side);
-    }
+    assert_eq!(regs.len(), 3, "target `reg` (with `f`), host-test `reg` (without `f`), and macro `reg`: {regs:?}");
+    let with_f = regs.iter().filter(|&&r| w.crates[r].input.features.contains(&"f") && w.crates[r].input.cfg.contains(&("feature", Some("f")))).count();
+    assert_eq!(with_f, 1, "only app's target `reg` has feature `f`");
     let Some(side_reg) = regs.iter().copied().find(|r| w.crates[*r].side == Side::Macro) else { panic!("the macro side's reg") };
-    for asker in [pm, harness, helpers_of(&w, Side::Macro)] {
+    for asker in [pm, helpers_of(&w, Side::Macro)] {
         assert!(w.crates[asker].input.deps.iter().any(|(n, d)| *n == "reg" && *d == side_reg), "`{}` on the macro side asks the one macro-side `reg`", w.crates[asker].input.name);
     }
     assert_eq!(side_of(helper), Side::Target);

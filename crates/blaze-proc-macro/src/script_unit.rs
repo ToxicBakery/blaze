@@ -688,15 +688,27 @@ fn include_argument<'a, 's>(
     Some(tail)
 }
 
-enum ScriptInput {
+/// Kind of file reference that [`script_modules`] finds in a build script source file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptInput {
     Module { explicit: bool },
     IncludeSource,
     IncludeData,
 }
 
-/// The bridge scanner keeps literals atomic and drops comments. Walk only declarations,
-/// retaining a path attribute across other attributes and restricted visibility.
-fn script_modules(
+/// Return the dedicated subdirectory of `script_root` when its parent folder is not a
+/// standard Rust target root (`src`, `tests`, `benches`, `examples`).
+pub fn script_dedicated_dir(script_root: &str) -> Option<&str> {
+    let norm = script_root.trim_start_matches("./");
+    norm.rsplit_once('/').map(|(parent, _)| parent).filter(|parent| {
+        !parent.is_empty()
+            && !matches!(parent.split('/').next(), Some("src" | "tests" | "benches" | "examples"))
+    })
+}
+
+/// Scan a build script source file for `mod`, `include!`, `include_str!`, and `include_bytes!`
+/// paths. Keep literals atomic and drop comments.
+pub fn script_modules(
     file: &Path,
     explicit_path_anchor: bool,
     text: &str,
@@ -1002,9 +1014,7 @@ fn digest_script(
             add_path(s);
         }
     }
-    if let Some((parent, _)) = root.rsplit_once('/').filter(|&(parent, _)| {
-        !matches!(parent.split('/').next(), Some("src" | "tests" | "benches" | "examples"))
-    }) {
+    if let Some(parent) = script_dedicated_dir(&root) {
         let mut stack = vec![parent.to_owned()];
         while let Some(dir_rel) = stack.pop() {
             let full_dir = pkg_dir.join(&dir_rel);

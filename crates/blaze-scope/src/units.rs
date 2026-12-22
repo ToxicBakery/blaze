@@ -465,14 +465,14 @@ fn unit_crates_in<'a>(
             }
         }
         *seen = true;
-        if !macro_crates.is_macro_crate(u) {
+        if u.kind != UnitKind::ProcMacro {
             todo.0.extend_from_iter(u.deps.iter().map(|d| d.unit.index()));
         }
     }
     let reached = reached.0.as_slice();
     let kept = |at: usize| {
         let u = &units[at];
-        macro_crates.is_macro_crate(u) || (!u.for_host && target_kind(u))
+        macro_crates.is_macro_crate(u) || (!u.for_host && target_kind(u)) || (u.for_host && u.kind == UnitKind::Lib)
     };
     let blaze = units.iter().enumerate().any(|(at, u)| reached[at] && kept(at) && matches!(macro_crates.unit_implicit(u).std, StdIs::Bstd(_)));
     // The program's own need of Rust's std is its own edge; a toolchain crate's is its row's
@@ -484,7 +484,7 @@ fn unit_crates_in<'a>(
     let rust_test = units.iter().enumerate().any(|(at, u)| {
         reached[at]
             && kept(at)
-            && !macro_crates.is_macro_crate(u)
+            && u.kind != UnitKind::ProcMacro
             && matches!(macro_crates.unit_implicit(u).std, StdIs::Rust)
             && matches!(u.kind, UnitKind::Bench(_) | UnitKind::Test { .. } | UnitKind::IntegrationTest(_))
     });
@@ -511,9 +511,9 @@ fn unit_crates_in<'a>(
         let base = numbered("/package/", u.package.0, alloc);
         let root = joined_root(&base, u.root.as_str()).ok_or(UnitsError::RootLeavesPackage { krate: name, root: u.root.as_str() })?;
         let mut deps = GuardedVec::new_in(alloc);
-        // A proc macro's code's dependencies are the host's, not in this list (a member's are
-        // pointed at the macro side's copies by `macro_side`).
-        if !macro_crates.is_macro_crate(u) {
+        // A proc macro's dependencies are rebuilt on the macro side by `macro_side`.
+        // Its library test harness keeps its target/host dependencies and `test` crate.
+        if u.kind != UnitKind::ProcMacro {
             for d in u.deps.iter() {
                 let to = at_of[d.unit.index()];
                 if to == usize::MAX {
