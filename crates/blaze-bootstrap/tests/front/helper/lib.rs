@@ -27,7 +27,7 @@ impl<const N: usize> Buffer<[u8; N]> {
     }
 }
 
-pub fn check_local_lengths_and_defaults() {
+pub fn check_local_lengths_and_defaults() / {panic} {
     const LEN: usize = 2;
     let before: [u8; (4 - 1) - 1] = [1; LEN];
     let explicit = Bytes::<LEN>::wrap(before);
@@ -66,7 +66,7 @@ where
 
 const PROJECTED: Projected<u32> = Projected::<u32>(7u8);
 
-pub fn check_projected_field() {
+pub fn check_projected_field() / {panic} {
     let byte: u8 = PROJECTED.0;
     assert!(byte == 7);
 }

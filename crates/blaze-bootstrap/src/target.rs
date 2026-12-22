@@ -100,7 +100,7 @@ impl TargetSpec {
             Self::LinuxX86_64 => Machine {
                 arch: Arch::X86_64,
                 os: Os::Linux,
-                features: 0,
+                features: Machine::X64_LEVEL,
             },
         }
     }

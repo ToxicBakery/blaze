@@ -29,7 +29,7 @@ impl<'w, 'n, 's> WorldLayoutFacts<'w, 'n, 's> {
     pub(super) fn new(world: &'w BootstrapWorld<'w, 'n>, scratch: Alloc<'s>) -> Self {
         Self {
             world, scratch, pending: core::cell::Cell::new(None),
-            failed_unit: core::cell::Cell::new(None), body_root: None,
+            failed_unit: core::cell::Cell::new(None), pending_adt: core::cell::Cell::new(None), body_root: None,
         }
     }
 

@@ -15,8 +15,9 @@ use blaze_emit::opt::{emit_opt_record_with_profile, finish_stream};
 use blaze_emit::opt::direct_isel::{DirectIselError, DirectIselOpts};
 use blaze_emit::{CallMode, EmitError, EmitProfile, RecordEmitError, RoutinePlaces};
 use blaze_export::{
-    CExport, Data, DataPlace, Entry, Exported, ExportRunner, Panic, RecordFunction, RecordsProgramIn,
-    ElfLinkMode, IncrementalLayoutConfig, SlotPadding, Tier, TlsRuntime, export_records_par_vec,
+    CExport, Data, DataPlace, Entry, Exported, ExportRunner, InitStatic, Panic, RecordFunction,
+    RecordsProgramIn, ElfLinkMode, IncrementalLayoutConfig, SlotPadding, Tier, TlsRuntime,
+    export_records_par_vec,
 };
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::{ContentId, Hasher};
@@ -404,6 +405,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
         let word = DataWord { at: 0, target: Some(target), addend: 0 };
         statics.push(CompiledStatic {
             export_c_name: None,
+            init_priority: None,
             space, item, symbol, bytes: Buffer::from_slice_in(&[0; 8], alloc), align: 8,
             mutable: false, words: Buffer::from_slice_in(&[word], alloc), outside: Buffer::new_in(alloc),
         });
@@ -1988,9 +1990,18 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     }
 
     let mut data_entries: Buffer<'_, Data<'_>> = Buffer::with_capacity_in(program.statics.len(), alloc);
+    let mut inits: Buffer<'_, InitStatic> = Buffer::new_in(alloc);
     let mut data_exports = 0usize;
     for st in program.statics.iter() {
         let mut bytes = st.bytes.as_slice();
+        if let Some(priority) = st.init_priority {
+            if st.space == Space::Tls {
+                return Err(BootstrapError::Export(fmt_msg(
+                    format_args!("cannot place thread-local static {:?} in an initializer section", st.item), alloc,
+                )));
+            }
+            inits.push(InitStatic { symbol: st.symbol, priority });
+        }
         if let Some(name) = st.export_c_name {
             // Blaze's TLS rows describe a runtime index and initialization
             // template. Neither is an addressable native TLS definition.
@@ -2033,7 +2044,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         profile: None,
         natives: None,
         exports: &exports,
-        inits: &[],
+        inits: inits.as_slice(),
         bootstrap_init: None,
         symbol_names: &symbol_names,
         producer: Some("blaze-bootstrap 0.0.0"),

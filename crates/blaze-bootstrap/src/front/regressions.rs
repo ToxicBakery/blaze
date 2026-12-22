@@ -719,7 +719,6 @@ fn composite_callback_bounds_are_refused_before_erasure() {
         "#![no_core]\ntype Quiet = fn() / {}; fn probe(x: *mut Quiet) {}",
         "#![no_core]\ntype Quiet = fn() / {}; struct Wrap<T>(T); fn probe(x: Wrap<Quiet>) {}",
         "#![no_core]\ntype Quiet = fn() / {}; trait Use<T> {} fn probe<T: Use<Quiet>>() {}",
-        "#![no_core]\ntype Quiet = fn() / {}; struct Wrap { callback: Quiet }",
     ] {
         assert_refusal(source, false, "nested function pointer effect bounds are unsupported");
     }

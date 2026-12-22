@@ -19,7 +19,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_lir::func::{FnAttrs, Inline};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_scope::names::{PathError, Resolved, Why, Written};
-use blaze_scope::resolve::{At, CrateNames, Names};
+use blaze_scope::resolve::{CrateNames, Names};
 use blaze_surface::{DefKind, ItemDetail, Namespace, PathKind};
 use blaze_ty::effect_ty::EffectSet;
 use blaze_typeck::dyn_compat::{FnFacts, MemberFacts, MemberShape, Receiver};
@@ -625,13 +625,13 @@ impl<'a> ParamScope<'a> {
 /// Optional resolver for named/path constants and type alias definitions during signature lowering.
 pub trait LowerContext<'n> {
     fn names(&self) -> &'n Names<'n>;
+    fn locations(&self) -> &crate::scope::BodyLocations<'n>;
     fn crate_extensions(&self) -> &[edition::Extensions];
 
     /// Reparsed types and constants use the grammar of the enclosing source file.
     fn extensions_for(&self, krate: usize, owner: Option<ScopeItemKey>) -> Option<edition::Extensions> {
         let defaults = *self.crate_extensions().get(krate)?;
         let names = self.names();
-        let c = *names.crates().get(krate)?;
         let place = owner.and_then(|key| {
             names.place(key).or_else(|| {
                 let container = self.items().get(&to_tc_key(key))?.container?;
@@ -642,10 +642,7 @@ pub trait LowerContext<'n> {
         if place.krate != krate {
             return None;
         }
-        let path = match place.at {
-            At::File(file) => c.files.get(crate::index(file))?.path,
-            At::Expansion(call) => c.tables.calls.get(&call)?.written,
-        };
+        let (_, path) = self.locations().source_origin(krate, place.at)?;
         Some(edition::default_extensions_for_path(path, defaults))
     }
 
@@ -671,6 +668,7 @@ pub trait LowerContext<'n> {
         u64::try_from(self.eval_const_bits(item)?).ok()
     }
     fn eval_const_bits(&self, item: ItemKey) -> Option<u128>;
+    fn const_ty(&self, _item: ItemKey) -> Option<PTy> { None }
     /// Heads already use the declaration table. Bodies must import from it.
     fn body_types(&self) -> Option<PTys<'_>> { None }
     fn const_param_ty(&self, item: ItemKey, index: u32) -> Option<PTy>;
@@ -1970,8 +1968,10 @@ fn literal_array_length<'n>(
     let width = cfg.atoms().iter().find(|(name, _)| *name == "target_pointer_width")?.1?.parse::<u32>().ok()?;
     if width == 0 || width > 64 { return None }
     let range = blaze_surface::Range { start: 0, end: u32::try_from(text.len()).ok()? };
+    let mut crate_cfg = crate::front::CrateCfg(cfg);
+    let mut no_module = blaze_zir::body::NoModule;
     let body = blaze_zir::body::lower_anon_const(
-        text, range, names.edition(krate), &mut crate::front::CrateCfg(cfg), &mut blaze_zir::body::NoModule, alloc,
+        text, range, names.edition(krate), &mut crate_cfg, &mut no_module, alloc,
     ).ok()?;
     let view = body.view();
     if view.diags().next().is_some() || view.unhandled().next().is_some() {
@@ -2095,8 +2095,9 @@ fn signature_usize(
     }
     let krate = ctx.names().krate(info.krate);
     let extensions = ctx.extensions_for(info.krate, Some(info.scope_key))?;
+    let mut crate_cfg = crate::front::CrateCfg(&krate.cfg);
     match usize_initializer(
-        info.text, krate.edition, extensions, &mut crate::front::CrateCfg(&krate.cfg),
+        info.text, krate.edition, extensions, &mut crate_cfg,
         || ctx.eval_const_u64(key),
     )? {
         UsizeInitializer::Value(value) => Some(value),
@@ -2365,7 +2366,8 @@ pub fn lower_type_ref<'n>(
                 .find(|(name, _)| *name == "target_pointer_width")
                 .and_then(|(_, value)| value.and_then(|v| v.parse::<u32>().ok()))
                 .ok_or(Refused::Form { what: "missing pattern type target pointer width", range })?;
-            return pattern_type(tys, base_ty, &pattern, width, range, &mut |path| {
+            let mut deferred = false;
+            let result = pattern_type(tys, base_ty, &pattern, width, range, &mut |path| {
                 let mut segments = Buffer::new_in(alloc);
                 for part in path.split("::") {
                     segments.push(part.trim());
@@ -2383,8 +2385,13 @@ pub fn lower_type_ref<'n>(
                     return Ok(v);
                 }
                 scope.pending_bound = Some(key);
+                deferred = true;
                 Err(Refused::Form { what: "unevaluated pattern type constant", range })
             });
+            if deferred && scope.body_owner.is_none() {
+                return Ok(tys.intern(PNode::Error)?);
+            }
+            return result;
         }
         TypeRef::Macro(_) => {
             // Signatures are unexpanded. Lower the call in its defining module, with
@@ -2473,10 +2480,13 @@ pub fn lower_type_ref<'n>(
             PNode::Error
         }
         TypeRef::Union(members) => {
-            for &id in view.ids(members)? {
-                lower_component(view, TypeId(id), module, ctx, scope, None, tys, alloc)?;
+            let ids = view.ids(members)?;
+            let mut elems = Buffer::with_capacity_in(ids.len(), alloc);
+            for &id in ids {
+                elems.push(lower_component(view, TypeId(id), module, ctx, scope, None, tys, alloc)?);
             }
-            PNode::Error
+            let list = tys.intern_list(elems.as_slice())?;
+            PNode::Union(list)
         }
         TypeRef::Error => PNode::Error,
     };
@@ -2500,7 +2510,8 @@ impl ExpandCx for TypeHost<'_, '_> {
     }
 
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
-        blaze_zir::body::cfg_outcome(predicate, &mut crate::front::CrateCfg(&self.caller.cfg), self.alloc)
+        let mut cfg = crate::front::CrateCfg(&self.caller.cfg);
+        blaze_zir::body::cfg_outcome(predicate, &mut cfg, self.alloc)
     }
 
     fn cfg_version_enabled(&self) -> bool {
@@ -2717,18 +2728,20 @@ fn lower_projections<'n>(
                     }
                 }
             }
-            let bounds = if let PNode::Param(i) = tys.view().node(subject)? {
-                scope.bounds.get(crate::index(i))
-            } else {
-                scope.projection_bounds.get(&subject)
-            };
-            if let Some(group) = bounds {
-                for &(trait_, args) in group.traits.iter() {
-                    if let Some(found) = declaring_trait(trait_, args, name, ctx, tys, range)? {
-                        if candidate.is_some() && candidate != Some(found) {
-                            return Err(Refused::Form { what: "ambiguous associated type", range });
+            if candidate.is_none() {
+                let bounds = if let PNode::Param(i) = tys.view().node(subject)? {
+                    scope.bounds.get(crate::index(i))
+                } else {
+                    scope.projection_bounds.get(&subject)
+                };
+                if let Some(group) = bounds {
+                    for &(trait_, args) in group.traits.iter() {
+                        if let Some(found) = declaring_trait(trait_, args, name, ctx, tys, range)? {
+                            if candidate.is_some() && candidate != Some(found) {
+                                return Err(Refused::Form { what: "ambiguous associated type", range });
+                            }
+                            candidate = Some(found);
                         }
-                        candidate = Some(found);
                     }
                 }
             }
@@ -2864,11 +2877,21 @@ fn lower_path_type<'n>(
         // Rust parses a bare identifier in angle brackets as a type. If it
         // names only a value, recover its const kind before checking arguments.
         // Body turbofish arguments arrive individually, without the outer
-        // declaration. signature_usize checks the resolved constant's type.
-        if single.is_some() {
+        // declaration. Check lexical const params first, then module values.
+        if let Some(name) = single {
+            let unraw = blaze_scope::task::unraw(name);
+            let shadowed = scope.body_owner.zip(pr.scope).map_or(false, |(owner, block)| {
+                ctx.local_value(owner, block, Name::of(unraw)).is_some()
+            });
+            if !shadowed {
+                if let Some(param) = scope.lookup(Name::of(unraw)).filter(|p: &ParamEntry| p.is_const) {
+                    return Ok(tys.intern(PNode::ConstParam(param.index))?);
+                }
+            }
             let def = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Values, written, alloc)
                 .ok().and_then(|value| value.whole(1));
             if let Some(def) = def {
+                let val_key = to_tc_key(def.key);
                 let expects_usize = expected_const.map_or(false, |ty: PTy| {
                     matches!(ctx.body_types().unwrap_or_else(|| tys.view()).node(ty), Ok(PNode::Uint(UintTy::Usize)))
                 });
@@ -2877,8 +2900,20 @@ fn lower_path_type<'n>(
                 } else {
                     None
                 };
-                if let Some(bits) = signature_usize(ctx, to_tc_key(def.key), pending) {
+                if let Some(bits) = signature_usize(ctx, val_key, pending) {
                     return Ok(tys.usize_value(bits)?);
+                }
+                if let Some((adt, index)) = ctx.unit_variant(val_key) {
+                    return Ok(tys.variant_value(adt, index)?);
+                }
+                if scope.body_owner.is_some()
+                    && ctx.items().get(&val_key).map_or(false, |info| matches!(info.detail, ItemDetail::Const { .. }))
+                {
+                    if let (Some(bits), Some(cty), Some(src)) = (ctx.eval_const_bits(val_key), ctx.const_ty(val_key), ctx.body_types()) {
+                        let ty = tys.copy_from(src, cty, None)?;
+                        return Ok(tys.intern(PNode::ConstValue { ty, bits })?);
+                    }
+                    scope.pending_bound = Some(val_key);
                 }
             }
         }
@@ -3541,6 +3576,7 @@ pub struct ParsedFnMeta<'a, 'n> {
     pub internal_symbol: bool,
     pub thread_local: bool,
     pub extern_weak: bool,
+    pub weak: bool,
     /// Active attribute after cfg_attr selection. Value macros resolve at
     /// the declaring item's site, not in the call site's namespace.
     pub symbol: Option<(&'a str, &'a str)>,
@@ -3548,8 +3584,44 @@ pub struct ParsedFnMeta<'a, 'n> {
     pub is_nounwind: bool,
     pub is_track_caller: bool,
     pub is_const: bool,
+    /// Parsed initializer priority for `.init_array*` or `__mod_init_func` statics.
+    pub init_priority: Option<Option<u32>>,
     pub fn_attrs: FnAttrs,
     pub type_attrs: TypeAttrs,
+}
+
+/// Parses an ELF `.init_array` or Mach-O `__mod_init_func` section name.
+fn parse_init_section(section: &str) -> Option<Option<u32>> {
+    if section == ".init_array" {
+        return Some(None);
+    }
+    if let Some(suffix) = section.strip_prefix(".init_array.") {
+        let bytes = suffix.as_bytes();
+        if !bytes.is_empty() && bytes.len() <= 5 {
+            let mut value = 0u32;
+            let mut all_digits = true;
+            for &b in bytes.iter() {
+                if b.is_ascii_digit() {
+                    value = value * 10 + u32::from(b - b'0');
+                } else {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if all_digits && value <= 65535 {
+                return Some(Some(value));
+            }
+        }
+        return Some(None);
+    }
+    if section == "__DATA,__mod_init_func"
+        || section == "__DATA_CONST,__mod_init_func"
+        || section.starts_with("__DATA,__mod_init_func,")
+        || section.starts_with("__DATA_CONST,__mod_init_func,")
+    {
+        return Some(None);
+    }
+    None
 }
 
 /// Decode linkage, storage and function flags in one walk of the active attributes.
@@ -3565,11 +3637,13 @@ pub fn parse_fn_meta<'a, 'n>(
     let mut internal_symbol = false;
     let mut thread_local = false;
     let mut extern_weak = false;
+    let mut weak = false;
     let mut no_mangle = false;
     let mut symbol = None;
     let mut is_intrinsic = false;
     let mut is_nounwind = false;
     let mut is_track_caller = false;
+    let mut init_priority = None;
     let mut fn_attrs = FnAttrs::default();
     let mut type_attrs = TypeAttrs::default();
     if (flags & sig::CONST) != 0 || parent.is_some() {
@@ -3595,6 +3669,7 @@ pub fn parse_fn_meta<'a, 'n>(
                 }
                 match name.as_str() {
                     "extern_weak" => extern_weak = true,
+                    "weak" => weak = true,
                     "external" => {}
                     _ => return Err(Refused::Form { what: "unsupported linkage", range: view.site(attr.args)? }),
                 }
@@ -3606,6 +3681,17 @@ pub fn parse_fn_meta<'a, 'n>(
             "export_name" | "link_name" => {
                 let rhs = args_text.trim().trim_start_matches('=').trim();
                 symbol = Some((path, rhs));
+            }
+            "link_section" => {
+                if matches!(attr.meta, blaze_zir::body::AttrMeta::KeyValue | blaze_zir::body::AttrMeta::Unsafe) {
+                    let rhs = args_text.trim().trim_start_matches('=').trim();
+                    let mut section = Text::new_in(scratch);
+                    if blaze_expand::decode_str_literal(rhs, |ch| section.push(ch)) {
+                        if let Some(priority) = parse_init_section(section.as_str()) {
+                            init_priority = Some(priority);
+                        }
+                    }
+                }
             }
             "rustc_const_unstable" => {
                 stability.unstable = Some(const_unstable(view, attr.args, edition, bump)?);
@@ -3661,12 +3747,14 @@ pub fn parse_fn_meta<'a, 'n>(
         internal_symbol,
         thread_local,
         extern_weak,
+        weak,
         no_mangle,
         symbol,
         is_intrinsic,
         is_nounwind,
         is_track_caller,
         is_const: type_attrs.is_const_body(),
+        init_priority,
         fn_attrs,
         type_attrs,
     })

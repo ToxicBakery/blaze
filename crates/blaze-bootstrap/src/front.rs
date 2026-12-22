@@ -143,6 +143,7 @@ pub struct CompiledStatic<'a> {
     pub item: ItemKey,
     pub symbol: Symbol,
     pub export_c_name: Option<&'a str>,
+    pub init_priority: Option<Option<u32>>,
     pub bytes: Buffer<'a, u8>,
     pub align: u32,
     pub mutable: bool,
@@ -267,7 +268,7 @@ struct NativeName<'a> {
 }
 
 fn export_spelling(text: &str) -> bool {
-    text.contains("no_mangle") || text.contains("export_name")
+    text.contains("no_mangle") || text.contains("export_name") || text.contains("link_section")
 }
 
 /// A declarative expansion must get the attribute from its input, a transcriber
@@ -1249,10 +1250,23 @@ impl<'n> BlockUses<'n> {
         }
         let alloc = self.bump.alloc();
         let text: &'n str = self.bump.alloc_str(view.text_at(range).ok()?);
-        let outline = blaze_zir::file_items::outline_item(text, self.krate.edition, alloc);
-        let (_, item) = outline.children(None).next()?;
-        let ItemDetail::Use { tree: Some(tree) } = item.detail else { return None };
-        let leaves = blaze_scope::task::use_leaves(item.text(text, tree), alloc)?;
+        let tree = {
+            let lex = parser::LexedStr::new(blaze_zir::parser_edition(self.krate.edition), text);
+            let mut depth = 0usize;
+            let mut start = None;
+            let mut end = None;
+            for i in 0..lex.len() {
+                let kind = lex.kind(i);
+                if kind.is_trivia() { continue; }
+                let tok = lex.text(i);
+                if tok == "(" || tok == "[" || tok == "{" { depth += 1; }
+                else if tok == ")" || tok == "]" || tok == "}" { depth = depth.checked_sub(1)?; }
+                else if depth == 0 && start.is_none() && tok == "use" { start = Some(lex.text_start(i).checked_add(tok.len())?); }
+                else if depth == 0 && start.is_some() && tok == ";" { end = Some(lex.text_start(i)); break; }
+            }
+            text.get(start?..end?)?
+        };
+        let leaves = blaze_scope::task::use_leaves(tree, alloc)?;
         let marks = with alloc = alloc { view.marks_in(range) }.ok()?;
         let mut out = Buffer::with_capacity_in(leaves.len(), alloc);
         for leaf in leaves.iter() {
@@ -1382,6 +1396,7 @@ struct BootstrapWorld<'s, 'n> {
     statics: Map<ItemKey, StaticItem, FixedState, Alloc<'n>>,
     darwin: bool,
     exports: Map<Symbol, ItemKey, FixedState, Alloc<'n>>,
+    init_statics: Map<ItemKey, Option<u32>, FixedState, Alloc<'n>>,
     export_roots: Option<&'n [ItemKey]>,
     buckets: ImplBuckets<'n>,
     langs_by_name: Map<&'n str, ItemKey, FixedState, Alloc<'n>>,
@@ -1451,6 +1466,7 @@ fn const_param_ty_at(params: &ConstParamIndex<'_>, item: ItemKey, index: u32) ->
 struct HeadLowerCtx<'w, 'n> {
     marks: Option<TextMarks<'n>>,
     names: &'n Names<'n>,
+    locations: &'w crate::scope::BodyLocations<'n>,
     crate_extensions: &'w [edition::Extensions],
     items: &'w Map<ItemKey, IndexedItem<'n>, FixedState, Alloc<'n>>,
     core_lang_items: &'w Map<LangItem, ItemKey, FixedState, Alloc<'n>>,
@@ -1463,6 +1479,7 @@ struct HeadLowerCtx<'w, 'n> {
     owner: ItemKey,
     pending_signatures: &'w PendingHeads<'n>,
     missing_alias: core::cell::Cell<Option<ItemKey>>,
+    missing_super: core::cell::Cell<bool>,
     const_store: &'w ConstStore<'n>,
 }
 
@@ -1473,6 +1490,7 @@ macro_rules! head_ctx {
         HeadLowerCtx {
             marks: $marks,
             names: $world.names,
+            locations: &$world.locations,
             crate_extensions: $world.crate_extensions.as_slice(),
             items: &$world.items,
             core_lang_items: &$world.core_lang_items,
@@ -1485,6 +1503,7 @@ macro_rules! head_ctx {
             owner: $owner,
             pending_signatures: &$world.pending_signatures,
             missing_alias: core::cell::Cell::new(None),
+            missing_super: core::cell::Cell::new(false),
             const_store: &$world.const_store,
         }
     };
@@ -1503,6 +1522,10 @@ impl HeadLowerCtx<'_, '_> {
 }
 
 impl<'n> LowerContext<'n> for HeadLowerCtx<'_, 'n> {
+    fn locations(&self) -> &crate::scope::BodyLocations<'n> {
+        self.locations
+    }
+
     fn crate_extensions(&self) -> &[edition::Extensions] {
         self.crate_extensions
     }
@@ -1593,7 +1616,11 @@ impl<'n> LowerContext<'n> for HeadLowerCtx<'_, 'n> {
     }
 
     fn direct_supers(&self, trait_: ItemKey) -> Option<(&[blaze_build::vtable::ObjectSuper], Option<PTys<'_>>)> {
-        Some((self.buckets.traits.get(&trait_)?.object_supers.as_slice(), None))
+        let Some(tr) = self.buckets.traits.get(&trait_) else {
+            self.missing_super.set(true);
+            return None;
+        };
+        Some((tr.object_supers.as_slice(), None))
     }
 
     fn assoc_type(&self, trait_: ItemKey, name: Name) -> Option<ItemKey> {
@@ -1621,6 +1648,10 @@ impl BootstrapWorld<'_, '_> {
 }
 
 impl<'n> LowerContext<'n> for BootstrapWorld<'_, 'n> {
+    fn locations(&self) -> &crate::scope::BodyLocations<'n> {
+        &self.locations
+    }
+
     fn crate_extensions(&self) -> &[edition::Extensions] {
         self.crate_extensions.as_slice()
     }
@@ -1653,6 +1684,10 @@ impl<'n> LowerContext<'n> for BootstrapWorld<'_, 'n> {
 
     fn unit_variant(&self, item: ItemKey) -> Option<(ItemKey, u32)> {
         self.variant_parents.get(&item).and_then(unit_variant_parent)
+    }
+
+    fn const_ty(&self, item: ItemKey) -> Option<PTy> {
+        self.fn_sigs.get(&item).map(|sig| sig.output)
     }
 
     fn const_param_ty(&self, item: ItemKey, index: u32) -> Option<PTy> {
@@ -1911,7 +1946,19 @@ fn crate_code_inputs<'n>(
     let edition = blaze_zir::parser_edition(c.edition);
     for mac in c.tables.macros.values() {
         match mac.body {
-            MacroBody::Rules(text) | MacroBody::Macro2 { body: text, .. } => {
+            MacroBody::Rules(text) => {
+                if !mac.body.accepts_fn_like(c.edition, arena.alloc()) {
+                    continue;
+                }
+                let lexed = parser::LexedStr::new(edition, text);
+                let tokens = (0..lexed.len()).filter(|&i| !lexed.kind(i).is_trivia()).map(|i| lexed.text(i));
+                if mac.export {
+                    deferred.template(mac.name, tokens)?;
+                } else {
+                    deferred.private_template(mac.name, tokens)?;
+                }
+            }
+            MacroBody::Macro2 { body: text, .. } => {
                 if !mac.body.accepts_fn_like(c.edition, arena.alloc()) {
                     continue;
                 }
@@ -1965,10 +2012,7 @@ fn crate_code_inputs<'n>(
                 MacroInput::Env(_) => continue,
                 MacroInput::Source(path) | MacroInput::Include(path) => path.as_str(),
             };
-            let file = match locations.source_at(at)? {
-                At::File(index) => index,
-                At::Expansion(call) => c.tables.calls.get(&call)?.loc.file,
-            };
+            let (file, _) = locations.source_origin(k, at)?;
             let from = c.files.get(crate::index(file))?;
             let path = blaze_scope::included::included_file(
                 env.read_folder(), Some(env.seen()), from.path, written, arena.alloc(),
@@ -2019,6 +2063,7 @@ fn crate_code_inputs<'n>(
             }
         }
     }
+    deferred.seal_crate()?;
     inputs.expansions(&mut reads, arena.alloc())?;
     Some(inputs)
 }
@@ -2065,7 +2110,7 @@ fn linked_crates<'a>(
         }
         *seen = true;
         let current = code.get_mut(k).ok_or_else(|| missing(k))?;
-        locations.index_files(c)?;
+        locations.index_crate(k)?;
         let mut inputs = sources.crate_env(k)
             .and_then(|env| crate_code_inputs(c, env, extra_envs, k, sources, locations, current));
         // std requests a panic runtime implicitly. Match Adts::panic and
@@ -2284,6 +2329,29 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let is_linked = |k: usize| linked.get(k).copied().ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("missing link status for crate {k}"), alloc,
         )));
+        // Mirror `blaze_cli::front_load::lang_places_of`: when building the Blaze workspace itself,
+        // a workspace copy of `blaze_own`, `blaze_machine`, or `bstd` shadows the single pinned
+        // toolchain copy for lang-item registration while keeping normal lookups intact.
+        let mut lang_providers = [
+            ("blaze_own", false, 0usize),
+            ("blaze_machine", false, 0),
+            ("bstd", false, 0),
+        ];
+        for (k, c) in names.crates().iter().enumerate() {
+            if !is_linked(k)? {
+                continue;
+            }
+            let is_toolchain = c.files.first().is_some_and(|f| f.path.starts_with("/toolchain/"));
+            for (lib, member, pinned) in &mut lang_providers {
+                if c.name == *lib {
+                    if is_toolchain {
+                        *pinned += 1;
+                    } else {
+                        *member = true;
+                    }
+                }
+            }
+        }
         let mut crate_extensions = Buffer::with_capacity_in(names.crates().len(), alloc);
         let mut crate_envs = Buffer::with_capacity_in(names.crates().len(), alloc);
         let mut needs_call_metadata = false;
@@ -2300,27 +2368,32 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 continue;
             }
             needs_call_metadata |= c.implicit.std.blaze_edition().is_some();
-            for lang in c.tables.langs.iter() {
-                let key = to_tc_key(lang.key);
-                if matches!(
-                    lang.name,
-                    "panic" | "panic_fmt" | "const_panic_fmt" | "panic_display" | "panic_str_2015"
-                        | "panic_nounwind" | "panic_explicit" | "panic_bounds_check"
-                        | "panic_misaligned_pointer_dereference"
-                ) || lang.name.starts_with("panic_const_") {
-                    panic_langs.insert(key, ());
-                }
-                // The builder calls this hook "drop_in_place". The pinned core marks
-                // the compiler-generated helper, not its public raw-pointer wrapper.
-                let name = if lang.name == "drop_glue" { "drop_in_place" } else { lang.name };
-                if let Some(first) = langs_by_name.insert(name, key).filter(|&first| first != key) {
-                    return Err(BootstrapError::Front(fmt_msg(
-                        format_args!(
-                            "duplicate lang item `{}` in `{}` ({:032x} and {:032x})",
-                            lang.name, c.name, first.0, key.0,
-                        ),
-                        alloc,
-                    )));
+            let is_toolchain = c.files.first().is_some_and(|f| f.path.starts_with("/toolchain/"));
+            let shadowed_lang = is_toolchain
+                && lang_providers.iter().any(|&(lib, member, pinned)| member && pinned == 1 && c.name == lib);
+            if !shadowed_lang {
+                for lang in c.tables.langs.iter() {
+                    let key = to_tc_key(lang.key);
+                    if matches!(
+                        lang.name,
+                        "panic" | "panic_fmt" | "const_panic_fmt" | "panic_display" | "panic_str_2015"
+                            | "panic_nounwind" | "panic_explicit" | "panic_bounds_check"
+                            | "panic_misaligned_pointer_dereference"
+                    ) || lang.name.starts_with("panic_const_") {
+                        panic_langs.insert(key, ());
+                    }
+                    // The builder calls this hook "drop_in_place". The pinned core marks
+                    // the compiler-generated helper, not its public raw-pointer wrapper.
+                    let name = if lang.name == "drop_glue" { "drop_in_place" } else { lang.name };
+                    if let Some(first) = langs_by_name.insert(name, key).filter(|&first| first != key) {
+                        return Err(BootstrapError::Front(fmt_msg(
+                            format_args!(
+                                "duplicate lang item `{}` in `{}` ({:032x} and {:032x})",
+                                lang.name, c.name, first.0, key.0,
+                            ),
+                            alloc,
+                        )));
+                    }
                 }
             }
 
@@ -2573,6 +2646,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             statics: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
             darwin: names.krate(bin_krate).cfg.atoms().binary_search(&("target_os", Some("macos"))).is_ok(),
             exports: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            init_statics: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             export_roots: None,
             buckets: ImplBuckets::new_in(alloc),
             langs_by_name,
@@ -2655,33 +2729,17 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         static_keys.sort_unstable();
         const_keys.sort_unstable();
 
-        // Index declared defaults before any field can refer to a later ADT.
-        // These signatures span the defaults and members passes only.
+        // Index trait auto flags and associated type names before lowering any
+        // ADT or trait generic defaults (e.g. `IncompleteLineProgram<R, Offset = <R as Reader>::Offset>`).
         let heads = blaze_own::HeapArena::new();
-        let mut adt_heads = Buffer::with_capacity_in(adt_keys.len(), heads.alloc());
-        for &key in adt_keys.iter() {
-            let info = world.indexed_item(key)?;
-            let (zir, marks) = world.signature(info, heads.alloc())?;
-            let view = zir.view();
-            if !view.cfg_out() {
-                let scope = world.head_parameters(key, info, &view, marks)?;
-                adt_heads.push(Some((key, zir, marks, scope)));
-            }
-        }
-
-        // A supertrait can use defaults from a later declaration, including
-        // cyclic references such as Try: FromResidual<<Self as Try>::Residual>.
-        let mut trait_heads = Buffer::with_capacity_in(trait_keys.len(), heads.alloc());
-        let mut trait_alias_heads = Buffer::new_in(heads.alloc());
+        let mut trait_sigs = Buffer::with_capacity_in(trait_keys.len(), heads.alloc());
         for &key in trait_keys.iter() {
             let info = world.indexed_item(key)?;
             let (zir, marks) = world.signature(info, heads.alloc())?;
-            if !zir.view().cfg_out() {
-                let scope = world.head_parameters(key, info, &zir.view(), marks)?;
-                if info.detail == ItemDetail::TraitAlias {
-                    trait_alias_heads.push(Some((key, zir, marks, scope)));
-                    continue;
-                }
+            if zir.view().cfg_out() {
+                continue;
+            }
+            if info.detail != ItemDetail::TraitAlias {
                 let flags = *zir.view().head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
                     format_args!("missing trait flags for {key:?}"), alloc,
                 )))?;
@@ -2695,9 +2753,39 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         world.buckets.insert_assoc(key, member, Name::of(name), AssocKind::Type, None)?;
                     }
                 }
+            }
+            trait_sigs.push(Some((key, info, zir, marks)));
+        }
+
+        // Index declared defaults before any field can refer to a later ADT.
+        // These signatures span the defaults and members passes only.
+        let mut adt_heads = Buffer::with_capacity_in(adt_keys.len(), heads.alloc());
+        for &key in adt_keys.iter() {
+            let info = world.indexed_item(key)?;
+            let (zir, marks) = world.signature(info, heads.alloc())?;
+            let view = zir.view();
+            if !view.cfg_out() {
+                let scope = world.head_parameters(key, info, &view, marks)?;
+                adt_heads.push(Some((key, zir, marks, scope)));
+            }
+        }
+
+        // A supertrait can use defaults from a later declaration, including
+        // cyclic references such as Try: FromResidual<<Self as Try>::Residual>.
+        let mut trait_heads = Buffer::with_capacity_in(trait_sigs.len(), heads.alloc());
+        let mut trait_alias_heads = Buffer::new_in(heads.alloc());
+        for row in trait_sigs.iter_mut() {
+            let (key, info, zir, marks) = row.take().ok_or_else(|| BootstrapError::Front(fmt_msg(
+                format_args!("missing unprocessed trait signature"), alloc,
+            )))?;
+            let scope = world.head_parameters(key, info, &zir.view(), marks)?;
+            if info.detail == ItemDetail::TraitAlias {
+                trait_alias_heads.push(Some((key, zir, marks, scope)));
+            } else {
                 trait_heads.push(Some((key, zir, marks, scope)));
             }
         }
+        drop(trait_sigs);
         // Follow alias dependencies before interning the referring alias.
         // Sorting by item key alone can leave a type alias in an ADT slot.
         let alias_arena = blaze_own::HeapArena::new();
@@ -2736,24 +2824,73 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
 
         // Resolve trait alias predicates before lowering any use in an ordinary
         // trait. An alias itself has no members or nominal trait definition.
+        // Because keys are visited in ItemKey order, a trait or trait alias that
+        // binds an inherited associated type (e.g. `DerefMut<Target = [u8]>`) may
+        // run before its supertrait's `object_supers` are populated. Replay any
+        // head that observed a missing supertrait once all trait heads are loaded.
+        let mut retry_aliases = Buffer::new_in(heads.alloc());
         for row in trait_alias_heads.iter_mut() {
             let (key, zir, marks, scope) = row.take().ok_or_else(|| BootstrapError::Front(fmt_msg(
                 format_args!("missing unprocessed trait alias"), alloc,
             )))?;
             let info = world.indexed_item(key)?;
-            world.lower_trait_head(key, info, zir.view(), marks, scope)?;
+            let (_, missed_super) = world.lower_trait_head(key, info, zir.view(), marks, scope)?;
+            if missed_super {
+                retry_aliases.push(Some((key, zir, marks)));
+            }
         }
         // A member may name a type inherited through a later trait. Index the
         // declaration names and all supertrait edges before lowering members.
         let mut member_scopes = Buffer::with_capacity_in(trait_heads.len(), heads.alloc());
+        let mut retry_traits = Buffer::new_in(heads.alloc());
         for row in trait_heads.iter_mut() {
             let (tc_key, zir, marks, scope) = row.take().ok_or_else(|| BootstrapError::Front(fmt_msg(
                 format_args!("missing unprocessed trait"), alloc,
             )))?;
             let info = world.indexed_item(tc_key)?;
-            let scope = world.lower_trait_head(tc_key, info, zir.view(), marks, scope)?;
+            let (scope, missed_super) = world.lower_trait_head(tc_key, info, zir.view(), marks, scope)?;
+            let slot = member_scopes.len();
             member_scopes.push(Some((tc_key, scope)));
+            if missed_super {
+                retry_traits.push(Some((tc_key, zir, marks, slot)));
+            }
         }
+        for _ in 0..16 {
+            if retry_aliases.is_empty() && retry_traits.is_empty() {
+                break;
+            }
+            let mut next_aliases = Buffer::new_in(heads.alloc());
+            for row in retry_aliases.iter_mut() {
+                let Some((key, zir, marks)) = row.take() else { continue };
+                let info = world.indexed_item(key)?;
+                let scope = world.head_parameters(key, info, &zir.view(), marks)?;
+                let (_, missed_super) = world.lower_trait_head(key, info, zir.view(), marks, scope)?;
+                if missed_super {
+                    next_aliases.push(Some((key, zir, marks)));
+                }
+            }
+            let mut next_traits = Buffer::new_in(heads.alloc());
+            for row in retry_traits.iter_mut() {
+                let Some((tc_key, zir, marks, slot)) = row.take() else { continue };
+                let info = world.indexed_item(tc_key)?;
+                let scope = world.head_parameters(tc_key, info, &zir.view(), marks)?;
+                let (scope, missed_super) = world.lower_trait_head(tc_key, info, zir.view(), marks, scope)?;
+                if let Some(cell) = member_scopes.get_mut(slot) {
+                    *cell = Some((tc_key, scope));
+                }
+                if missed_super {
+                    next_traits.push(Some((tc_key, zir, marks, slot)));
+                }
+            }
+            let prev_total = retry_aliases.len() + retry_traits.len();
+            let next_total = next_aliases.len() + next_traits.len();
+            retry_aliases = next_aliases;
+            retry_traits = next_traits;
+            if next_total == 0 || next_total >= prev_total {
+                break;
+            }
+        }
+        drop((retry_aliases, retry_traits));
         for row in member_scopes.iter_mut() {
             let (tc_key, scope) = row.take().ok_or_else(|| BootstrapError::Front(fmt_msg(
                 format_args!("missing unprocessed trait members"), alloc,
@@ -2903,7 +3040,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         view: ZirBodyView<'_>,
         marks: Option<TextMarks<'n>>,
         mut scope: ParamScope<'n>,
-    ) -> Result<ParamScope<'n>, BootstrapError<'n>> {
+    ) -> Result<(ParamScope<'n>, bool), BootstrapError<'n>> {
         let flags_bits = *view.head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("missing trait flags for {tc_key:?}"), self.alloc,
         )))?;
@@ -2920,7 +3057,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let self_ty = scope.self_ty.ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("missing Self for {tc_key:?}"), self.alloc,
         )))?;
-        let (supertraits, preds) = {
+        let (supertraits, preds, missed_super) = {
             let ctx = head_ctx!(self, marks, tc_key, &[]);
             let mut supertraits = Buffer::new_in(self.alloc);
             let bounds = lower_supertraits(
@@ -2964,14 +3101,14 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     }
                 }
             }
-            (supertraits, preds)
+            (supertraits, preds, ctx.missing_super.get())
         };
 
         self.defer_signature_const(tc_key, &scope)?;
         let generics = scope.total_count();
         if info.detail == ItemDetail::TraitAlias {
             self.buckets.trait_aliases.insert(tc_key, (generics, preds));
-            return Ok(scope);
+            return Ok((scope, missed_super));
         }
         self.container_self_ty.insert(tc_key, self_ty);
         self.record_param_names(tc_key, &scope);
@@ -2991,9 +3128,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut stored_preds = Buffer::with_capacity_in(preds.len(), self.alloc);
         stored_preds.extend_from_slice(&preds);
         self.predicates.insert(tc_key, stored_preds);
-        let defaults = self.head_defaults.remove(&tc_key).ok_or_else(|| BootstrapError::Front(fmt_msg(
-            format_args!("missing defaults for {tc_key:?}"), self.alloc,
-        )))?;
+        let defaults = self.head_defaults.remove(&tc_key)
+            .or_else(|| self.buckets.traits.remove(&tc_key).map(|t| t.defaults))
+            .ok_or_else(|| BootstrapError::Front(fmt_msg(
+                format_args!("missing defaults for {tc_key:?}"), self.alloc,
+            )))?;
         self.buckets.insert_trait(
             tc_key,
             info.scope_key,
@@ -3012,7 +3151,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 const_params,
             },
         )?;
-        Ok(scope)
+        Ok((scope, missed_super))
     }
 
     fn lower_trait_members(
@@ -3391,6 +3530,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
     ) -> Result<(), BootstrapError<'n>> {
         self.advance_lowering_revision()?;
         self.anon_consts.insert(tc_key, (owner, source));
+        if self.enclosing_blocks.get(&tc_key).is_none() {
+            if let Some(&enclosing) = self.enclosing_blocks.get(&owner) {
+                self.enclosing_blocks.insert(tc_key, enclosing);
+            }
+        }
         let mut attrs = TypeAttrs::default();
         attrs.0 |= TypeAttrs::CONST_BODY | TypeAttrs::CONST_INITIALIZER;
         self.item_attrs.insert(tc_key, attrs);
@@ -3565,7 +3709,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     };
                     let field_ty = {
                         let ctx = head_ctx!(self, marks, tc_key, &[]);
-                        lower_component(
+                        lower_type_ref(
                             &view,
                             f.ty,
                             info.module,
@@ -3643,7 +3787,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             };
                             let fty = {
                                 let ctx = head_ctx!(self, marks, tc_key, &[]);
-                                lower_component(
+                                lower_type_ref(
                                     &view,
                                     f.ty,
                                     info.module,
@@ -4464,6 +4608,25 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         self.runtime_definitions.get(target).copied()
     }
 
+    fn is_shadowed_toolchain_crate(&self, krate: usize) -> bool {
+        let k = self.names.krate(krate);
+        if !k.files.first().is_some_and(|f| f.path.starts_with("/toolchain/")) {
+            return false;
+        }
+        let mut pinned = 0usize;
+        let mut member = false;
+        for (idx, other) in self.names.crates().iter().enumerate() {
+            if other.name == k.name && self.crate_envs.get(idx).is_some_and(|e| e.is_some()) {
+                if other.files.first().is_some_and(|f| f.path.starts_with("/toolchain/")) {
+                    pinned += 1;
+                } else {
+                    member = true;
+                }
+            }
+        }
+        member && pinned == 1
+    }
+
     fn declaration_symbol(
         &mut self,
         key: ItemKey,
@@ -4490,7 +4653,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         // in the shared arena when selecting a foreign call's local definition.
         let native = native_name(self.darwin, raw, self.bump);
         let symbol = Symbol::of_name(native);
-        if !foreign && has_body {
+        if !foreign && has_body && !meta.weak {
+            if self.is_shadowed_toolchain_crate(info.krate) {
+                return Ok(Ok(None));
+            }
             if self.export_roots.is_some() && !self.exports.contains_key(&symbol) {
                 return Err(BootstrapError::Front(fmt_msg(
                     format_args!("native export {native:?} discovered after binding began in {key:?}"), self.alloc,
@@ -4634,7 +4800,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     let mut scope = self.head_parameters(owner, info, &zir.view(), marks)?;
                     if matches!(info.detail, ItemDetail::Trait | ItemDetail::TraitAlias) {
                         let frozen = self.buckets.traits.get(&owner).and_then(|t| t.object_shape);
-                        let scope = self.lower_trait_head(owner, info, zir.view(), marks, scope)?;
+                        let (scope, _) = self.lower_trait_head(owner, info, zir.view(), marks, scope)?;
                         if info.detail == ItemDetail::Trait {
                             self.lower_trait_members(owner, scope)?;
                             // Settling a value signature rebuilds its entire trait.
@@ -4818,6 +4984,18 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         self.statics.insert(tc_key, StaticItem {
             thread_local: meta.thread_local, mutable, extern_weak: meta.extern_weak,
         });
+        if info.foreign_abi.is_none() && has_body {
+            if let Some(priority) = meta.init_priority {
+                if !self.is_shadowed_toolchain_crate(info.krate) {
+                    if self.export_roots.is_some() && !self.init_statics.contains_key(&tc_key) {
+                        return Err(BootstrapError::Front(fmt_msg(
+                            format_args!("initializer static discovered after binding began in {tc_key:?}"), self.alloc,
+                        )));
+                    }
+                    self.init_statics.insert(tc_key, priority);
+                }
+            }
+        }
         let bound = scope.output_pointer_bound(&view);
         if mutable && bound.is_some() {
             return Err(BootstrapError::Front(fmt_msg(
@@ -5826,8 +6004,19 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         for (_, &item) in self.exports.iter() {
             pending.push(item);
         }
+        for (&item, _) in self.init_statics.iter() {
+            pending.push(item);
+        }
         pending.sort_unstable();
+        let mut deduped: Buffer<'_, ItemKey> = Buffer::with_capacity_in(pending.len(), work);
+        let mut prev: Option<ItemKey> = None;
         for &item in pending.iter() {
+            if prev != Some(item) {
+                deduped.push(item);
+                prev = Some(item);
+            }
+        }
+        for &item in deduped.iter() {
             let sig = self.fn_sigs.get(&item).ok_or_else(|| BootstrapError::Front(fmt_msg(
                 format_args!("missing export signature for {item:?}"), self.alloc,
             )))?;
@@ -5837,7 +6026,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 )));
             }
         }
-        let roots: &'n [ItemKey] = self.bump.alloc_slice_copy(&pending);
+        let roots: &'n [ItemKey] = self.bump.alloc_slice_copy(&deduped);
         self.export_roots = Some(roots);
         Ok(roots)
     }
@@ -6646,7 +6835,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         settle.done();
                         continue;
                     }
-                    let (outcome, failed_unit) = {
+                    let (outcome, failed_unit, pending_adt) = {
                         let mut cw = WorldLayoutFacts::new(self, scratch);
                         cw.body_root = body_root;
                         let answer = value_of(
@@ -6659,8 +6848,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             Limits::DEFAULT,
                             self.alloc,
                         );
-                        (answer, cw.failed_unit.get())
+                        (answer, cw.failed_unit.get(), cw.pending_adt.get())
                     };
+                    if let Some(adt) = pending_adt {
+                        self.settle_signature(adt, ground, layouts, codes)?;
+                        continue;
+                    }
                     match outcome {
                         Ok(Answer::Done(rec)) => {
                             if let Some(&(adt, variant, repr)) = self.discriminant_items.get(&need.item) {
@@ -6873,6 +7066,9 @@ impl World for BootstrapWorld<'_, '_> {
     }
 
     fn fn_effect_row(&self, _: Seal, item: ItemKey) -> Fetch<Option<EffectRow>> {
+        if self.panic_langs.contains_key(&item) {
+            return Ok(Some(EffectRow::concrete(blaze_ty::effect_ty::EffectSet::PANIC)));
+        }
         Ok(self.call_metadata(item).map(|sig| callbacks::row(&self.callback_phase, sig.effects)))
     }
 
@@ -7151,13 +7347,19 @@ impl World for BootstrapWorld<'_, '_> {
         }
     }
 
-    fn const_value(&self, _seal: Seal, item: ItemKey) -> Fetch<Option<u64>> {
-        if let Some(bits) = self.eval_const_bits(item) {
-            // A settled wide scalar cannot become a u64 by requesting it again.
-            return match u64::try_from(bits) {
+    fn const_value(&self, seal: Seal, item: ItemKey) -> Fetch<Option<u64>> {
+        match self.const_bits(seal, item)? {
+            Some(bits) => match u64::try_from(bits) {
                 Ok(val) => Ok(Some(val)),
                 Err(_) => Ok(None),
-            };
+            },
+            None => Ok(None),
+        }
+    }
+
+    fn const_bits(&self, _seal: Seal, item: ItemKey) -> Fetch<Option<u128>> {
+        if let Some(bits) = self.eval_const_bits(item) {
+            return Ok(Some(bits));
         }
         if self.items.get(&item).map_or(false, |i| matches!(i.detail, ItemDetail::Const { .. }))
             || self.anon_consts.get(&item).is_some()
@@ -7725,6 +7927,7 @@ struct WorldLayoutFacts<'w, 'n, 's> {
     scratch: Alloc<'s>,
     pending: core::cell::Cell<Option<coroutines::Request<'n>>>,
     failed_unit: core::cell::Cell<Option<usize>>,
+    pending_adt: core::cell::Cell<Option<ItemKey>>,
     body_root: Option<BodyConstRoot>,
 }
 
@@ -7785,6 +7988,10 @@ impl LayoutFacts for WorldLayoutFacts<'_, '_, '_> {
     }
 
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+        if self.world.signature_pending(key) {
+            self.pending_adt.set(Some(key));
+            return None;
+        }
         self.world.adt_view(key)
     }
 
@@ -9952,11 +10159,11 @@ fn prepare_lowering<'s, 'a>(
         if !matches!(info.detail,
             ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. })
         {
-            pending.push(key);
+            pending.push((info.krate, key));
         }
     }
     pending.sort_unstable();
-    for &key in pending.iter() {
+    for &(_, key) in pending.iter() {
         world.settle_signature(key, &mut ground_tys, &mut layouts, &mut codes)?;
     }
     drop(pending);
@@ -9988,26 +10195,75 @@ fn prepare_lowering<'s, 'a>(
             0
         };
         let matched = keys.len();
+        let keep_going = match std::env::var("BLAZE_BOOTSTRAP_KEEP_GOING") {
+            Ok(v) => v.as_str() == "1",
+            Err(_) => false,
+        };
+        let mut errors: usize = 0;
+        let mut first_err: Option<BootstrapError<'_>> = None;
         for &key in keys.iter() {
             if matches!(world.indexed_item(key)?.detail, ItemDetail::Const { .. }) {
-                world.eval_const_settled(key, List::EMPTY, &mut ground_tys, &mut layouts, &mut codes)?;
-                let info = world.indexed_item(key)?;
-                let line = fmt_msg(format_args!(
-                    "blaze-bootstrap: evaluated const {}::{} [{:032x}] (no executable)\n",
-                    names.krate(info.krate).name, info.name.ok_or_else(|| BootstrapError::Front(fmt_msg(
-                        format_args!("missing name for constant {key:?}"), alloc,
-                    )))?, key.0,
-                ), alloc);
-                progress(line.as_str())?;
+                match world.eval_const_settled(key, List::EMPTY, &mut ground_tys, &mut layouts, &mut codes) {
+                    Ok(_) => {
+                        let info = world.indexed_item(key)?;
+                        let line = fmt_msg(format_args!(
+                            "blaze-bootstrap: evaluated const {}::{} [{:032x}] (no executable)\n",
+                            names.krate(info.krate).name, info.name.ok_or_else(|| BootstrapError::Front(fmt_msg(
+                                format_args!("missing name for constant {key:?}"), alloc,
+                            )))?, key.0,
+                        ), alloc);
+                        progress(line.as_str())?;
+                    }
+                    Err(err) => {
+                        if !keep_going {
+                            return Err(err);
+                        }
+                        errors += 1;
+                        let info = world.indexed_item(key)?;
+                        let line = fmt_msg(format_args!(
+                            "blaze-bootstrap: KEEP_GOING_ERROR #{errors} const {}::{} [{:032x}]: {err}\n",
+                            names.krate(info.krate).name, info.name.unwrap_or("<anonymous>"), key.0,
+                        ), alloc);
+                        progress(line.as_str())?;
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
                 continue;
             }
-            world.ensure_body_checked(key, &mut ground_tys, &mut layouts, &mut codes)?;
-            let info = world.indexed_item(key)?;
+            match world.ensure_body_checked(key, &mut ground_tys, &mut layouts, &mut codes) {
+                Ok(_) => {
+                    let info = world.indexed_item(key)?;
+                    let line = fmt_msg(format_args!(
+                        "blaze-bootstrap: type-checked {}::{} [{:032x}] (body only, no executable)\n",
+                        names.krate(info.krate).name, info.name.unwrap_or("<anonymous>"), key.0,
+                    ), alloc);
+                    progress(line.as_str())?;
+                }
+                Err(err) => {
+                    if !keep_going {
+                        return Err(err);
+                    }
+                    errors += 1;
+                    let info = world.indexed_item(key)?;
+                    let line = fmt_msg(format_args!(
+                        "blaze-bootstrap: KEEP_GOING_ERROR #{errors} fn {}::{} [{:032x}]: {err}\n",
+                        names.krate(info.krate).name, info.name.unwrap_or("<anonymous>"), key.0,
+                    ), alloc);
+                    progress(line.as_str())?;
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
             let line = fmt_msg(format_args!(
-                "blaze-bootstrap: type-checked {}::{} [{:032x}] (body only, no executable)\n",
-                names.krate(info.krate).name, info.name.unwrap_or("<anonymous>"), key.0,
+                "blaze-bootstrap: keep-going summary: {errors} error(s) out of {matched} items\n",
             ), alloc);
             progress(line.as_str())?;
+            return Err(err);
         }
         if gaps != 0 {
             return Err(BootstrapError::Cli(fmt_msg(format_args!(
@@ -10955,6 +11211,11 @@ fn walk<'a>(
                 item: st_item,
                 symbol: *sub_symbols.get(alloc_idx).ok_or_else(missing)?,
                 export_c_name: if alloc_idx == 0 { export_c_name } else { None },
+                init_priority: if alloc_idx == 0 {
+                    world.init_statics.get(&st_item).copied()
+                } else {
+                    None
+                },
                 bytes,
                 align,
                 mutable,
@@ -11740,6 +12001,7 @@ impl<'s, 'a> Tables<'s, 'a> {
                 format_args!("missing symbol for {table:?}"), alloc,
             )))?,
             export_c_name: None,
+            init_priority: None,
             bytes,
             align: 8,
             mutable: false,

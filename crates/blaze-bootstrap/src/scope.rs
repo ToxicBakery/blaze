@@ -16,7 +16,7 @@ use blaze_scope::body_macros::{BodyScoped, Scoped};
 use blaze_scope::resolve::{At, CrateNames, Found, Names, SourceFile, SourceTexts, resolve_crates};
 use blaze_scope::task::{Loc, Member, Par};
 use blaze_scope::units::{Origin, UnitCrates};
-use blaze_surface::{PathKind, ScopeError, Site};
+use blaze_surface::{ItemDetail, PathKind, ScopeError, Site};
 use blaze_unit_graph::UnitId;
 use blaze_zir::body::by_name::{MacroNames, NoMacro, PathAt, Resolved};
 
@@ -38,7 +38,7 @@ fn member_site(members: &[Member<'_>], text: &str) -> (usize, usize, usize) {
     (members.as_ptr().addr(), text.as_ptr().addr(), text.len())
 }
 
-pub(crate) struct BodyLocations<'a> {
+pub struct BodyLocations<'a> {
     names: &'a Names<'a>,
     included: Map<ItemKey, Option<u32>, FixedState, Alloc<'a>>,
     blocks: Map<ItemKey, BlockSource<'a>, FixedState, Alloc<'a>>,
@@ -83,6 +83,32 @@ impl<'a> BodyLocations<'a> {
         Ok(())
     }
 
+    pub(crate) fn index_crate(&mut self, krate: usize) -> Result<(), BootstrapError<'a>> {
+        let c = *self.names.crates().get(krate).ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("missing crate {krate} for body locations"), self.names.alloc(),
+        )))?;
+        self.index_files(c)?;
+        for declaration in c.tables.texts.values() {
+            let it = &declaration.0;
+            let origin = declaration.1;
+            let Some((_, outline)) = self.names.outline_at(krate, origin) else {
+                continue;
+            };
+            let Some(row) = outline.items().get(it.item.at()) else {
+                continue;
+            };
+            if matches!(row.detail, ItemDetail::Fn { .. } | ItemDetail::Static { .. } | ItemDetail::Const { .. }) {
+                self.index(krate, it.key, it.key, it.text);
+            }
+        }
+        for (&owner_key, member_list) in c.tables.members.iter() {
+            for (i, member) in member_list.iter().enumerate() {
+                self.index_member(krate, owner_key, member_list, i, member);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn source_at(&self, at: At) -> Option<At> {
         match at {
             At::File(_) => Some(at),
@@ -91,6 +117,56 @@ impl<'a> BodyLocations<'a> {
                 None => Some(at),
             },
         }
+    }
+
+    /// Unwinds `included` and synthetic `"blocks"` fragments to the enclosing
+    /// source file index and written path, falling back to `c.tables.calls`
+    /// or a rewritten statement-include shell in `c.bodies`.
+    pub(crate) fn source_origin(&self, krate: usize, mut at: At) -> Option<(u32, &'a str)> {
+        let c = *self.names.crates().get(krate)?;
+        for _ in 0..=self.blocks.len() {
+            let call = match self.source_at(at)? {
+                At::File(file) => return Some((file, c.files.get(crate::index(file))?.path)),
+                At::Expansion(call) => call,
+            };
+            let Some(parent) = self.blocks.get(&call) else {
+                if let Some(src) = c.tables.calls.get(&call) {
+                    return Some((src.loc.file, src.written));
+                }
+                for held in c.bodies.iter() {
+                    if held.writer.map_or(false, |writer| writer.call == call) {
+                        return Some((held.src.loc.file, held.src.written));
+                    }
+                }
+                return None;
+            };
+            let mut place = self.names.place(parent.owner)?;
+            if place.krate != krate {
+                return None;
+            }
+            let is_owner_text = match self.names.item_text(parent.owner) {
+                Some(it) => core::ptr::eq(it.text, parent.text),
+                None => false,
+            };
+            if !is_owner_text {
+                if let Some(members) = self.names.members(parent.owner) {
+                    let member: Option<&Member<'a>> = match members {
+                        [only] if core::ptr::eq(only.text, parent.text) => Some(only),
+                        [..] => match self.member_indices.get(&member_site(members, parent.text)) {
+                            Some(&idx) => members.get(idx),
+                            None => None,
+                        },
+                    };
+                    if let Some(m) = member {
+                        if let Some(written_by) = m.written_by {
+                            place.at = At::Expansion(written_by);
+                        }
+                    }
+                }
+            }
+            at = place.at;
+        }
+        None
     }
 
     pub(crate) fn index_member(&mut self, krate: usize, owner: ItemKey, members: &[Member<'a>], i: usize, member: &Member<'a>) {
@@ -103,6 +179,7 @@ impl<'a> BodyLocations<'a> {
     pub(crate) fn index(&mut self, krate: usize, key: ItemKey, owner: ItemKey, text: &'a str) {
         let c = self.names.krate(krate);
         let fragment = blaze_scope::task::key_of(c.key, key, "blocks", "", 0);
+        if self.blocks.get(&fragment).is_some() { return; }
         let Some(expansion) = c.expansions.get(&fragment) else { return };
         // Retain only the offset mapping. Rendering and nested-item scanning
         // use a temporary arena, and a mismatch still fails only on lookup.

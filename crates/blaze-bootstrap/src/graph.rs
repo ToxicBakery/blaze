@@ -85,6 +85,27 @@ pub fn bootstrap_crates<'a>(
                 key.update(triple.as_bytes());
                 c.key = blaze_id::CrateItemKey(key.finish());
             }
+            if row.role == Role::Library && row.lib == "test" {
+                // library/test/build.rs emits enable_unstable_features on nightly.
+                c.cfg.push(("enable_unstable_features", None));
+                let mut key = blaze_ids::Hasher::new("blaze-bootstrap test enable_unstable_features 1");
+                key.update(&c.key.0.0);
+                key.update(triple.as_bytes());
+                c.key = blaze_id::CrateItemKey(key.finish());
+            }
+            if row.name == "libc"
+                && (triple == "x86_64-unknown-linux-gnu" || triple == "aarch64-unknown-linux-gnu")
+                && !c.cfg.iter().any(|(name, _)| *name == "linux_time_bits64")
+            {
+                // libc 0.2.190+ build.rs emits linux_time_bits64 on 64-bit Linux targets.
+                c.cfg.push(("linux_time_bits64", None));
+                let mut key = blaze_ids::Hasher::new("blaze-bootstrap libc linux_time_bits64 1");
+                key.update(&c.key.0.0);
+                key.update(triple.as_bytes());
+                c.key = blaze_id::CrateItemKey(key.finish());
+            }
+            c.cfg.sort_unstable();
+            c.cfg.dedup();
         }
     }
     Ok(result)
