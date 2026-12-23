@@ -349,6 +349,12 @@ impl Facts for NestedFacts<'_, '_> {
     fn is_into_future_trait(&self, trait_: tc::ItemKey) -> bool {
         self.facts.is_into_future_trait(trait_)
     }
+    fn is_deref_mut_trait(&self, trait_: tc::ItemKey) -> bool {
+        self.facts.is_deref_mut_trait(trait_)
+    }
+    fn is_index_mut_trait(&self, trait_: tc::ItemKey) -> bool {
+        self.facts.is_index_mut_trait(trait_)
+    }
     fn assoc_item(&self, trait_: tc::ItemKey, name: tc::Name) -> Option<tc::ItemKey> {
         self.facts.assoc_item(trait_, name)
     }

@@ -3537,7 +3537,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         if open_binders && !self.field_binders.is_empty() && self.facts.fn_binders() {
             let has_binder = self.origs[range.clone()]
                 .iter()
-                .any(|o| self.field_binders.binary_search(o).is_ok());
+                .any(|&o| self.field_binder_of(o).is_some());
             if has_binder {
                 let mut pinned = ScratchVec::new_in(self.alloc);
                 self.binder_pinned_slots(slot_ty, &mut pinned, e)?;
@@ -3545,14 +3545,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 for k in 0..width {
                     let o = self.origs[range.start + k];
                     let is_pinned = pinned.get(k).copied().unwrap_or(true);
-                    if is_pinned && self.field_binders.binary_search(&o).is_ok() {
-                        instances.insert(o, o);
+                    if is_pinned {
+                        if let Some(root) = self.field_binder_of(o) {
+                            instances.insert(root, o);
+                        }
                     }
                 }
                 for k in 0..width {
                     let mut o = self.origs[range.start + k];
-                    if self.field_binders.binary_search(&o).is_ok() {
-                        o = *instances.entry(o).or_insert_with(|| self.b.origin(false));
+                    if let Some(root) = self.field_binder_of(o) {
+                        o = *instances.entry(root).or_insert_with(|| self.b.origin(false));
                     }
                     col.push(o);
                 }

@@ -315,14 +315,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         if let Some(slots) = self.eval_assoc_slots(&heads, assoc_col.ty(), assoc_col.as_slice(), &param_span, &reg_pos, base_pos_count, expected_out) {
             return Ok(Some(slots));
         }
-        // One-level forwarding (`type Output = <I as SliceIndex<[T]>>::Output`).
+        // Follow bounded forwarding chains such as `[T; N]` -> `[T]` -> `SliceIndex::Output`.
         // Never keep partial bindings after a failed index alignment, or interpret
         // an index position as a position of the base.
-        let Ok(PNode::Alias { trait_: inner_tr, name: inner_name, .. }) = heads.node(assoc_col.ty()) else {
-            return Ok(None);
-        };
-        let Ok(crate::Kids::List(alias_kids)) = heads.kids(assoc_col.ty()) else { return Ok(None) };
-        let Some(&arg0) = alias_kids.first() else { return Ok(None) };
         if !idx_has_slots {
             let Some(tc) = trait_col else { return Ok(None) };
             let Ok(crate::Kids::List(hkids)) = heads.kids(tc.ty()) else { return Ok(None) };
@@ -332,40 +327,71 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 return Ok(None);
             }
         }
-        // Select once before walking any header. Multiple different answers
-        // to the forwarded projection do not prove an exact position.
-        let mut inner = None;
-        for row in self.ck.selected_at(e) {
-            if row.trait_ != inner_tr || row.name != Some(inner_name) {
-                continue;
-            }
-            let blaze_typeck::Selected::Impl { imp, .. } = row.selected else { return Ok(None) };
-            if inner.replace(imp).map_or(false, |prev| prev != imp) {
+        const MAX_INDEX_ASSOC_DEPTH: usize = 8;
+        let mut visited: ScratchVec<ItemKey, A> = ScratchVec::new_in(self.alloc);
+        visited.push(imp);
+        let mut cur_assoc = assoc_col.ty();
+        let mut cur_params = param_span;
+        let empty_regs = BTreeMap::new_in(self.alloc);
+        for _ in 0..MAX_INDEX_ASSOC_DEPTH {
+            let Ok(PNode::Alias { trait_: inner_tr, name: inner_name, .. }) = heads.node(cur_assoc) else {
                 return Ok(None);
+            };
+            let Ok(crate::Kids::List(alias_kids)) = heads.kids(cur_assoc) else { return Ok(None) };
+            let Some(&arg0) = alias_kids.first() else { return Ok(None) };
+            // Select the unique matching unvisited impl for this projection step.
+            let mut next_step = None;
+            for row in self.ck.selected_at(e) {
+                if row.trait_ != inner_tr || row.name != Some(inner_name) {
+                    continue;
+                }
+                let blaze_typeck::Selected::Impl { imp: cand_imp, .. } = row.selected else { return Ok(None) };
+                if visited.iter().any(|&seen| seen == cand_imp) {
+                    continue;
+                }
+                if next_step.as_ref().map_or(false, |&(prev, _, _)| prev == cand_imp) {
+                    continue;
+                }
+                let Ok((cand_self, Some(cand_trait))) = regions.impl_header(cand_imp) else { continue };
+                let Ok(PNode::ExTrait(tr, _)) = heads.node(cand_trait.ty()) else { continue };
+                let Ok(crate::Kids::List(ihkids)) = heads.kids(cand_trait.ty()) else { continue };
+                if tr != inner_tr || ihkids.len() != alias_kids.len() {
+                    continue;
+                }
+                let mut cand_params = BTreeMap::new_in(self.alloc);
+                if !self.bind_head_ty(&heads, cand_self.ty(), arg0, &cur_params, &mut cand_params) {
+                    continue;
+                }
+                let mut matched = true;
+                for (&ih, &ak) in ihkids.iter().zip(alias_kids.iter()).skip(1) {
+                    if !self.bind_head_ty(&heads, ih, ak, &cur_params, &mut cand_params) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if !matched {
+                    continue;
+                }
+                let Ok(cand_assoc) = regions.impl_assoc(cand_imp, inner_name) else { return Ok(None) };
+                if next_step.is_some() {
+                    return Ok(None);
+                }
+                next_step = Some((cand_imp, cand_assoc, cand_params));
             }
-        }
-        let Some(inner_imp) = inner else { return Ok(None) };
-        let Ok((inner_self, inner_trait)) = regions.impl_header(inner_imp) else { return Ok(None) };
-        let Ok(inner_assoc) = regions.impl_assoc(inner_imp, inner_name) else { return Ok(None) };
-        let mut inner_params = BTreeMap::new_in(self.alloc);
-        if !self.bind_head_ty(&heads, inner_self.ty(), arg0, &param_span, &mut inner_params) {
-            return Ok(None);
-        }
-        let Some(itc) = inner_trait else { return Ok(None) };
-        let Ok(PNode::ExTrait(tr, _)) = heads.node(itc.ty()) else { return Ok(None) };
-        let Ok(crate::Kids::List(ihkids)) = heads.kids(itc.ty()) else { return Ok(None) };
-        if tr != inner_tr || ihkids.len() != alias_kids.len() {
-            return Ok(None);
-        }
-        for (&ih, &ak) in ihkids.iter().zip(alias_kids.iter()).skip(1) {
-            if !self.bind_head_ty(&heads, ih, ak, &param_span, &mut inner_params) {
+            let Some((next_imp, next_assoc, next_params)) = next_step else {
                 return Ok(None);
+            };
+            if let Some(slots) = self.eval_assoc_slots(
+                &heads, next_assoc.ty(), next_assoc.as_slice(), &next_params,
+                &empty_regs, base_pos_count, expected_out,
+            ) {
+                return Ok(Some(slots));
             }
+            visited.push(next_imp);
+            cur_assoc = next_assoc.ty();
+            cur_params = next_params;
         }
-        Ok(self.eval_assoc_slots(
-            &heads, inner_assoc.ty(), inner_assoc.as_slice(), &inner_params,
-            &BTreeMap::new_in(self.alloc), base_pos_count, expected_out,
-        ))
+        Ok(None)
     }
 
     fn index_impl(&self, e: ExprId, base: PTy, idx: PTy) -> Result<Option<ItemKey>, Refusal> {
@@ -376,6 +402,35 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 if found.replace(imp).map_or(false, |prev| prev != imp) {
                     return Ok(None);
                 }
+            }
+        }
+        Ok(found)
+    }
+
+    fn mut_operator_impl(&self, e: ExprId, base: PTy, idx: Option<PTy>) -> Result<Option<ItemKey>, Refusal> {
+        let mut found = None;
+        // `selected_at` returns only associated-type projections (`row.name.is_some()`).
+        // `DerefMut` and `IndexMut` rows have `row.name == None`, so read `call_selections`.
+        for row in self.ck.call_selections(e) {
+            if row.name.is_some() {
+                continue;
+            }
+            let matches_row = match idx {
+                Some(idx_ty) => {
+                    self.facts.is_index_mut_trait(row.trait_)
+                        && self.list(row.args, e)? == [base, idx_ty]
+                }
+                None => {
+                    self.facts.is_deref_mut_trait(row.trait_)
+                        && self.list(row.args, e)? == [base]
+                }
+            };
+            if !matches_row {
+                continue;
+            }
+            let blaze_typeck::Selected::Impl { imp, .. } = row.selected else { return Ok(None) };
+            if found.replace(imp).map_or(false, |prev| prev != imp) {
+                return Ok(None);
             }
         }
         Ok(found)
@@ -428,11 +483,21 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         } else {
             self.prove_operator_impl(imp, &[subject], e)?;
         }
-        // Typeck registers the additional DerefMut / IndexMut obligation
-        // without exporting its impl. The shared impl cannot witness that
-        // separate proof. Only closed operations have no region to constrain.
+        // Prove the separate DerefMut or IndexMut impl when typeck exported it.
+        // Without a unique selected impl, refuse non-closed mutable places closed.
         if mutable && !closed {
-            return self.refuse(Form::CalleeUnknown, e);
+            let Some(mut_imp) = self.mut_operator_impl(e, base.ty, index.map(|idx| idx.ty.ty))? else {
+                return self.refuse(Form::CalleeUnknown, e);
+            };
+            if let Some(idx) = index {
+                let at = match idx.at {
+                    At::Place(ip) => Some(self.info(ip)),
+                    At::Const => None,
+                };
+                self.prove_operator_impl(mut_imp, &[subject, (idx.ty, at)], e)?;
+            } else {
+                self.prove_operator_impl(mut_imp, &[subject], e)?;
+            }
         }
         Ok(())
     }

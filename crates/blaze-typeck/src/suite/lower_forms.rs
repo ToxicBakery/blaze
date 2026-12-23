@@ -1892,3 +1892,26 @@ fn union_match_removes_exhaustive_bool_alternatives_and_array_patterns() {
         assert_eq!(super::show(&fx, c.types.view(), ty), "char");
     }
 }
+
+/// `Err(Error {})?;` as a semicolon statement has an unconstrained `Ok` type variable that
+/// receives `!` from the `ControlFlow::Break` arm through `coerce_many_complete`. Diverging
+/// fallback must resolve that variable to `!` so `Result<!, Error>: Try` holds cleanly.
+#[test]
+fn question_mark_on_err_in_semi_falls_back_ok_type_to_never() {
+    let (fx, s) = crate::fixture::rung_7c();
+    let mut b = Bb::new();
+    let _io = b.param("io");
+    let err_ctor = b.path(&["Err"]);
+    let err_inner = b.struct_lit(&["Error"], &[], None);
+    let err_val = b.call(err_ctor, &[err_inner]);
+    let try_expr = b.try_op(err_val);
+    let stmt = b.semi(try_expr);
+    let ok_ctor = b.path(&["Ok"]);
+    let zero = b.int(Some(IntSuffix::Uint(UintTy::U8)));
+    let tail = b.call(ok_ctor, &[zero]);
+    let root = b.block(&[stmt], Some(tail));
+    let c = check_body(&fx, &b, s.same, root, Plant::None, InferPlant::None);
+    assert!(c.diags.is_empty(), "expected clean check for `Err(Error {{}})?;`, got {:?}", c.diags);
+    let Some(&try_ty) = c.expr_ty.get(try_expr.ix()) else { panic!("missing try_expr type") };
+    assert_eq!(super::show(&fx, c.types.view(), try_ty), "!");
+}

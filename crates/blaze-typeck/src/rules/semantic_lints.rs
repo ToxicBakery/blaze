@@ -301,8 +301,6 @@ pub fn check_generic_capability_params<W: World>(
     let mut bounds = crate::scratch_vec(alloc);
     let mut layout = crate::zir::Guarded::new(ParamSet::new(), alloc);
     let copy = reads.lang_item(LangItem::Copy)?;
-    // A bounded scan stays linear when either side of the lookup is small.
-    let scan = capability_traits.len().min(predicates.clauses.len()) <= 8;
     let mut capabilities = crate::zir::Guarded::new(blaze_hash::cap::Set::new(), alloc);
     for &clause in predicates.clauses {
         let PClause::Trait { trait_, args } = clause else { continue };
@@ -315,8 +313,8 @@ pub fn check_generic_capability_params<W: World>(
             with alloc = alloc { layout.value_mut().try_insert(index) }.map_err(|r| table_alloc(r.why))?;
             continue;
         }
-        let listed = if scan {
-            capability_traits.contains(&trait_)
+        let listed = if capability_traits.is_empty() {
+            false
         } else {
             if capabilities.is_empty() {
                 for &key in capability_traits {

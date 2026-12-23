@@ -516,3 +516,96 @@ fn supertrait_alias_walk_overflow_returns_limit_supertraits() {
         Ok(Outcome::Need(n)) => panic!("expected CheckError::Limit(Limit::Supertraits), got Ok(Need({:?}))", n.questions),
     }
 }
+
+/// A pending wrapper ADT obligation `Wrap<F, G, G::Output>: Runner` whose unique matching impl
+/// requires `F: FnMut(&G::Output) -> Ret` deduces the unannotated closure parameter type.
+/// A wrapper trait with two competing matching impls stays uninferred without guessing.
+#[test]
+fn unique_wrapper_impl_deduces_closure_param_and_ambiguous_does_not() {
+    let mut world = Fx::new();
+    let fx = &mut world;
+    let sized = fx.tr("Sized", 1, [].into(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let (p0, p1, p2) = (fx.param(0), fx.param(1), fx.param(2));
+    let rust_call = FnPtrHeader { abi: Abi::RustCall, safety: Safety::Safe, c_variadic: false };
+
+    let fn_once = fx.tr("FnOnce", 2, [].into(), &["Output"]);
+    fx.lang(LangItem::FnOnce, fn_once);
+    let fn_out = fx.alias(fn_once, "Output", &[p0, p1]);
+    let call_once = fx.trait_fn(fn_once, "call_once", true, &[p0, p1], fn_out);
+    fx.set_header(call_once, rust_call);
+    let sup_once = fx.bound(fn_once, &[p0, p1]);
+    let fn_mut = fx.tr("FnMut", 2, [sup_once].into(), &[]);
+    fx.lang(LangItem::FnMut, fn_mut);
+    let sup_mut = fx.bound(fn_mut, &[p0, p1]);
+    let fn_ = fx.tr("Fn", 2, [sup_mut].into(), &[]);
+    fx.lang(LangItem::Fn, fn_);
+
+    let bool_ = fx.ty(PNode::Bool);
+    let unit = fx.unit();
+
+    let item_ty = fx.strukt("Item", 0, &[]);
+    let item = fx.adt(item_ty, &[]);
+    let r_item = fx.r(Mutbl::Not, item);
+    let item_impl = fx.imp("item_methods", 0, item, None, &[], [].into());
+    fx.impl_fn(item_impl, "flag", true, &[r_item], bool_);
+
+    let gen_tr = fx.tr("Gen", 1, [].into(), &["Output"]);
+    let gen_unit_k = fx.strukt("UnitGen", 0, &[]);
+    let gen_unit = fx.adt(gen_unit_k, &[]);
+    fx.imp("gen_unit", 0, gen_unit, Some((gen_tr, &[])), &[("Output", item)], [].into());
+
+    // Unique wrapper impl: `impl<F, G, R> Runner for Wrap<F, G, G::Output> where G: Gen, F: FnMut(&G::Output) -> R`.
+    let runner = fx.tr("Runner", 1, [].into(), &[]);
+    let wrap_k = fx.strukt("Wrap", 3, &[]);
+    let g_out = fx.alias(gen_tr, "Output", &[p1]);
+    let wrap_self = fx.adt(wrap_k, &[p0, p1, g_out]);
+    let ref_g_out = fx.r(Mutbl::Not, g_out);
+    let fn_args = fx.tuple(&[ref_g_out]);
+    let b_gen = fx.bound(gen_tr, &[p1]);
+    let b_fn = fx.bound(fn_mut, &[p0, fn_args]);
+    let b_ret = fx.proj(fn_once, &[p0, fn_args], "Output", p2);
+    fx.imp("runner_wrap", 3, wrap_self, Some((runner, &[])), &[], [b_gen, b_fn, b_ret].into());
+
+    let unit_gen_out = fx.alias(gen_tr, "Output", &[gen_unit]);
+    let wrap_unit = fx.adt(wrap_k, &[p0, gen_unit, unit_gen_out]);
+    let req_unique = fx.bound(runner, &[wrap_unit]);
+    fx.func("run_unique", 1, &[p0], unit, [req_unique].into());
+
+    // Ambiguous control: two matching impls for `AmbWrap<F>` (one with `FnMut(&Item)`, one blanket).
+    let amb_tr = fx.tr("AmbRunner", 1, [].into(), &[]);
+    let amb_k = fx.strukt("AmbWrap", 1, &[]);
+    let amb_self = fx.adt(amb_k, &[p0]);
+    let amb_args = fx.tuple(&[r_item]);
+    let amb_fn = fx.bound(fn_mut, &[p0, amb_args]);
+    fx.imp("amb_wrap_1", 1, amb_self, Some((amb_tr, &[])), &[], [amb_fn].into());
+    fx.imp("amb_wrap_2", 1, p0, Some((amb_tr, &[])), &[], [].into());
+    let req_amb = fx.bound(amb_tr, &[amb_self]);
+    fx.func("run_amb", 1, &[p0], unit, [req_amb].into());
+
+    let ok_caller = fx.func("ok_caller", 0, &[], unit, [].into());
+    let amb_caller = fx.func("amb_caller", 0, &[], unit, [].into());
+    fx.finish();
+
+    let mut b_ok = Bb::new();
+    let x = b_ok.bind("x");
+    let xl = b_ok.local(x);
+    let call_flag = b_ok.method(xl, "flag", &[]);
+    let cl_ok = b_ok.closure(&[x], call_flag);
+    let f_ok = b_ok.path(&["run_unique"]);
+    let call_ok = b_ok.call(f_ok, &[cl_ok]);
+    let root_ok = b_ok.block(&[], Some(call_ok));
+    let c_ok = check_body(&world, &b_ok, ok_caller, root_ok, Plant::None, InferPlant::None);
+    assert!(codes(&c_ok).is_empty(), "unique wrapper impl must deduce closure param, got {:?}", c_ok.diags);
+
+    let mut b_amb = Bb::new();
+    let y = b_amb.bind("y");
+    let yl = b_amb.local(y);
+    let call_flag_amb = b_amb.method(yl, "flag", &[]);
+    let cl_amb = b_amb.closure(&[y], call_flag_amb);
+    let f_amb = b_amb.path(&["run_amb"]);
+    let call_amb = b_amb.call(f_amb, &[cl_amb]);
+    let root_amb = b_amb.block(&[], Some(call_amb));
+    let c_amb = check_body(&world, &b_amb, amb_caller, root_amb, Plant::None, InferPlant::None);
+    assert!(!codes(&c_amb).is_empty(), "competing wrapper impls must not guess closure param type");
+}

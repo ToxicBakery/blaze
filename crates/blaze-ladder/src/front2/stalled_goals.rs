@@ -331,12 +331,20 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
     if let Some(error) = interiors.table {
         return check(error);
     }
-    // No block was lowered. Use its own range for a direct future obligation.
+    // No block was lowered. Report a recorded witness refusal before the generic gap.
     let Some(out) = &interiors.out else {
         let node = match done.types.view().node(row.ty) {
             Ok(node) => node,
             Err(why) => return check(why),
         };
+        if let tc::PNode::Future(block, _, _) = node {
+            if let Some(&(_, error)) = interiors.refused.as_slice().iter().find(|&&(b, _)| b == block) {
+                return check(error);
+            }
+        }
+        if let Some(&(_, error)) = interiors.refused.as_slice().first() {
+            return check(error);
+        }
         let at = if let tc::PNode::Future(block, _, _) = node {
             let Some(&at) = written.expr_ranges.get(block.ix()) else {
                 return check(tc::CheckError::Malformed(tc::Malformed::Expr(block)));

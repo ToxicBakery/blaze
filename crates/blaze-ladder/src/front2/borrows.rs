@@ -531,6 +531,10 @@ pub struct BorrowLangs {
     pub fn_traits: [Option<tc::ItemKey>; 3],
     /// `Deref`: for [`Facts::deref_impl`].
     pub deref: Option<tc::ItemKey>,
+    /// `DerefMut`: for [`Facts::is_deref_mut_trait`].
+    pub deref_mut: Option<tc::ItemKey>,
+    /// `IndexMut`: for [`Facts::is_index_mut_trait`].
+    pub index_mut: Option<tc::ItemKey>,
     /// `core::future::Future`, for [`Facts::is_future_trait`].
     pub future: Option<tc::ItemKey>,
     /// Compiler-builtin traits whose associated types always have zero lifetimes:
@@ -564,6 +568,8 @@ impl BorrowLangs {
             relates_nothing: [lang("sized"), lang("meta_sized"), lang("pointee_sized"), lang("destruct")],
             fn_traits: [lang("fn"), lang("fn_mut"), lang("fn_once")],
             deref: lang("deref"),
+            deref_mut: lang("deref_mut"),
+            index_mut: lang("index_mut"),
             future: lang("future_trait"),
             discriminant_kind,
             pointee,
@@ -704,6 +710,8 @@ pub struct BorrowFacts<'a> {
     /// the toolchain's library (its key covers them).
     relates_nothing: [Option<tc::ItemKey>; 4],
     fn_traits: [Option<tc::ItemKey>; 3],
+    deref_mut: Option<tc::ItemKey>,
+    index_mut: Option<tc::ItemKey>,
     future_trait: Option<tc::ItemKey>,
     pin: Option<tc::ItemKey>,
     into_future_trait: Option<tc::ItemKey>,
@@ -808,6 +816,8 @@ impl<'a> BorrowFacts<'a> {
             constant_initializer: false,
             relates_nothing: [None; 4],
             fn_traits: [None; 3],
+            deref_mut: None,
+            index_mut: None,
             future_trait: None,
             pin: None,
             into_future_trait: None,
@@ -1037,6 +1047,12 @@ impl Facts for ReadBy<'_, '_> {
     }
     fn is_into_future_trait(&self, trait_: tc::ItemKey) -> bool {
         Some(trait_) == self.facts.into_future_trait
+    }
+    fn is_deref_mut_trait(&self, trait_: tc::ItemKey) -> bool {
+        Some(trait_) == self.facts.deref_mut
+    }
+    fn is_index_mut_trait(&self, trait_: tc::ItemKey) -> bool {
+        Some(trait_) == self.facts.index_mut
     }
     fn assoc_item(&self, trait_: tc::ItemKey, name: tc::Name) -> Option<tc::ItemKey> {
         let at = self.facts.assoc_items.binary_search_by_key(&(trait_.0, name), |&(k, n, _)| (k, n)).ok()?;
@@ -1725,6 +1741,8 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     g.fn_binders = plant != FactsPlant::FnBindersFree;
     g.relates_nothing = langs.relates_nothing;
     g.fn_traits = langs.fn_traits;
+    g.deref_mut = langs.deref_mut;
+    g.index_mut = langs.index_mut;
     g.future_trait = langs.future;
     g.pin = langs.pin;
     g.into_future_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::IntoFuture).ok().flatten().map(checker_of);
@@ -1794,6 +1812,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     gather_adt_rows(r, ctx, &all_adts, adt_facts.as_ref(), &mut g);
     gather_inst_drop_and_copy(r, ctx, adt_facts.as_ref(), owner_copy_adts.as_slice(), &mut g);
     ensure_deref_selected_impls(r, &mut g, &mut work.selected);
+    gather_adt_and_deref_clause_traits(r, owner, &all_adts, &mut g, &mut work);
     // From here the records are only read. Each head's regions (D148) are its head record's,
     // read in place through ONE reader (head_record.rs `RegionReader` over `Store::regions`):
     // no fn's text is read here, and a head whose regions were not made (no record, the head
@@ -3691,6 +3710,79 @@ fn ensure_deref_selected_impls<'n, 'a, S: NamesSource<'n>>(
     }
 }
 
+// Gather traits referenced in ADT well-formedness clauses (`all_adts`) and `deref_impls`
+// predicates, then expand them transitively so `wf_adt` and `trait_lifetimes` see every
+// declared ADT bound and supertrait.
+fn gather_adt_and_deref_clause_traits<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    owner: tc::ItemKey,
+    all_adts: &[u128],
+    g: &mut BorrowFacts<'a>,
+    work: &mut GatherWork<'a>,
+) using alloc: Alloc<'a> {
+    let mut seen = Covariant::new(Set::new(), alloc);
+    for &k in work.traits.iter() {
+        seen.insert(k);
+    }
+    let prev_len = work.traits.len();
+    {
+        let tys = r.store.tys.view();
+        let regions = r.store.regions.reader(alloc);
+        let mut walk = TypeWalk::new(alloc);
+        let walk_preds = |key: tc::ItemKey, walk: &mut TypeWalk<'_>, seen: &mut Set<u128>, traits: &mut Vec<u128>| {
+            if let Some(p) = r.store.preds.get(&key) {
+                for cl in p.clauses.iter() {
+                    match *cl {
+                        tc::PClause::Trait { trait_, args } | tc::PClause::ForFields { trait_, args, .. } => {
+                            if seen.insert(trait_.0) {
+                                traits.push(trait_.0);
+                            }
+                            walk.list(tys, args);
+                        }
+                        tc::PClause::Projection { trait_, args, term, .. } => {
+                            if seen.insert(trait_.0) {
+                                traits.push(trait_.0);
+                            }
+                            walk.list(tys, args);
+                            walk.push(term);
+                        }
+                        tc::PClause::TypeOutlives { ty, .. } => walk.push(ty),
+                        tc::PClause::Const { args, .. } => walk.list(tys, args),
+                        tc::PClause::RowLacks { row, .. } => walk.push(row),
+                        tc::PClause::RegionOutlives { .. } => {}
+                    }
+                }
+            }
+        };
+        for &k in all_adts {
+            let key = tc::ItemKey(k);
+            walk_preds(key, &mut walk, &mut seen, &mut work.traits);
+            clause_roots(&regions, key, &mut |t| walk.push(t));
+        }
+        for &(_, imp) in g.deref_impls.iter() {
+            if let Some(ih) = r.store.impls.get(&imp) {
+                if let Some(tr) = ih.trait_ {
+                    if seen.insert(tr.0) {
+                        work.traits.push(tr.0);
+                    }
+                }
+            }
+            walk_preds(imp, &mut walk, &mut seen, &mut work.traits);
+            clause_roots(&regions, imp, &mut |t| walk.push(t));
+        }
+        walk.visit(tys, None, |node| {
+            if let tc::PNode::ExTrait(k, _) | tc::PNode::ExProj { trait_: k, .. } | tc::PNode::Alias { trait_: k, .. } = node {
+                if seen.insert(k.0) {
+                    work.traits.push(k.0);
+                }
+            }
+        });
+    }
+    if work.traits.len() > prev_len {
+        gather_transitive_trait_heads(r, owner, g, work);
+    }
+}
+
 fn gather_head_reads_and_shapes<'n, 'a, S: NamesSource<'n>>(
     r: &Records<'_, 'n, S>,
     ctx: GatherCtx<'_, '_>,
@@ -3975,6 +4067,9 @@ fn walk_store_trait_and_alias_counts<'n, 'a, S: NamesSource<'n>>(
     };
     let mut add_impl = |key: tc::ItemKey, include_assoc: bool| {
         if let Some(ih) = r.store.impls.get(&key) {
+            if let Some(tr) = ih.trait_ {
+                g.trait_counts.push((tr.0, None));
+            }
             walk.push(ih.self_ty);
             walk.list(tys, ih.trait_args.list());
             if include_assoc {
@@ -4015,11 +4110,14 @@ fn walk_store_trait_and_alias_counts<'n, 'a, S: NamesSource<'n>>(
         }
     }
     for &k in roots {
-        if let Some(row) = r.store.adts.get(&tc::ItemKey(k)) {
+        let key = tc::ItemKey(k);
+        if let Some(row) = r.store.adts.get(&key) {
             for f in row.fields.iter() {
                 walk.push(f.ty);
             }
         }
+        predicates(key, &mut walk, g);
+        clause_roots(regions, key, &mut |t| walk.push(t));
     }
     walk.visit(tys, None, |node| count_node(node, g));
 }
@@ -10025,5 +10123,221 @@ fn main() {}
                 );
             }
         });
+    }
+
+    #[test]
+    fn adt_predicate_traits_in_call_wf_and_deref_mut_pass_front2_borrowck() {
+        const ADT_WF_AND_DEREF_MUT: &str = r#"
+use core::ops::{Deref, DerefMut};
+
+pub trait Marker {}
+impl Marker for () {}
+
+pub struct Wrap<T>(pub T);
+impl<T> Wrap<T> {
+    pub fn make(v: T) -> Self {
+        Self(v)
+    }
+}
+
+pub struct Bounded<T: Marker>(pub T);
+pub struct Defaulted<T, A: Marker = ()>(pub T, pub A);
+impl<T> Defaulted<T> {
+    pub fn empty(v: T) -> Self {
+        Self(v, ())
+    }
+}
+
+pub fn call_defaulted() -> Defaulted<u32> {
+    Defaulted::empty(1)
+}
+
+pub fn call_nested_bounded() -> Wrap<Bounded<()>> {
+    Wrap::make(Bounded(()))
+}
+
+pub struct Guard<'a, T> {
+    pub inner: &'a mut T,
+}
+
+impl<'a, T> Deref for Guard<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.inner
+    }
+}
+
+impl<'a, T> DerefMut for Guard<'a, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.inner
+    }
+}
+
+pub fn deref_mut_ok<'p, 'a, 'b>(g: &'p mut Guard<'a, &'b u32>, long: &'b u32) {
+    **g = long;
+}
+
+pub fn deref_mut_bad<'p, 'a, 'b>(g: &'p mut Guard<'a, &'b u32>, short: &'a u32) {
+    **g = short;
+}
+
+pub fn ref_cell_deref_mut_ok(cell: &core::cell::RefCell<u32>) {
+    *cell.borrow_mut() = 7;
+    let mut g = cell.borrow_mut();
+    *g += 1;
+}
+
+fn main() {}
+"#;
+        with_single_file_world("adt_wf_deref_mut", "/adt_wf/", "/adt_wf/src/main.rs", ADT_WF_AND_DEREF_MUT, |names, world, alloc| {
+            let bodies = world.bodies(alloc);
+            let by_name = |name: &str| {
+                let Some(found) = bodies.iter().find_map(|&(body, _)| match body {
+                    BodyRef::Free(k) => (names.item_text(k).and_then(|item| item.name) == Some(name)).then_some(body),
+                    BodyRef::Member { is_trait: false, name: mname, .. } => (mname == name).then_some(body),
+                    BodyRef::Member { is_trait: true, .. } => None,
+                }) else {
+                    panic!("missing fixture body {name}");
+                };
+                found
+            };
+
+            for name in ["call_defaulted", "call_nested_bounded", "deref_mut_ok", "ref_cell_deref_mut_ok"] {
+                let (types, borrows) = world.check_borrows(by_name(name), alloc);
+                assert!(types.is_clean(), "POSITIVE {name} types: {types:?}");
+                assert!(borrows.is_clean(), "POSITIVE {name} borrows: {borrows:?}");
+            }
+
+            let (types, bad) = world.check_borrows(by_name("deref_mut_bad"), alloc);
+            assert!(types.is_clean(), "NEGATIVE deref_mut_bad types: {types:?}");
+            assert!(bad.refused.is_none(), "NEGATIVE deref_mut_bad refused: {bad:?}");
+            assert!(!bad.findings.is_empty(), "NEGATIVE deref_mut_bad must report an outlives finding");
+        });
+    }
+
+    #[test]
+    fn deref_mut_higher_ranked_field_binder_and_array_slice_index_mut() {
+        const HR_DEREF_AND_ARRAY_SLICE: &str = r#"
+use core::mem::ManuallyDrop;
+use core::ops::{Deref, DerefMut};
+
+pub struct Borrowed<'a>(pub &'a u8);
+
+pub struct LinearLike<T, F: FnOnce(T)> {
+    value: ManuallyDrop<T>,
+    cleanup: ManuallyDrop<F>,
+}
+
+impl<T, F: FnOnce(T)> Deref for LinearLike<T, F> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T, F: FnOnce(T)> DerefMut for LinearLike<T, F> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+
+pub struct Holder<'a> {
+    pub guard: LinearLike<Borrowed<'a>, for<'b> fn(Borrowed<'b>)>,
+}
+
+pub fn holder_deref_mut_direct_ok<'a>(h: &mut Holder<'a>, x: &'a u8) {
+    h.guard.0 = x;
+}
+
+pub fn holder_deref_mut_reborrow_ok<'a>(h: &mut Holder<'a>, x: &'a u8) {
+    let r = &mut h.guard;
+    r.0 = x;
+}
+
+pub fn holder_deref_mut_short_value_bad<'a, 's>(h: &mut Holder<'a>, short: &'s u8) {
+    h.guard.0 = short;
+}
+
+pub struct FnHolder {
+    pub guard: FnGuard<for<'b> fn(&'b u8)>,
+}
+
+pub struct FnGuard<F>(pub F);
+
+impl<F> Deref for FnGuard<F> {
+    type Target = F;
+    fn deref(&self) -> &F {
+        &self.0
+    }
+}
+
+impl<F> DerefMut for FnGuard<F> {
+    fn deref_mut(&mut self) -> &mut F {
+        &mut self.0
+    }
+}
+
+pub fn fn_holder_overwrite_short_bad<'s>(h: &mut FnHolder, f: fn(&'s u8)) {
+    *h.guard = f;
+}
+
+pub fn array_slice_index_mut_ok<'a>(buf: &'a u8, n: usize) {
+    let mut arr = [Borrowed(buf), Borrowed(buf), Borrowed(buf), Borrowed(buf)];
+    let slice: &mut [Borrowed<'a>] = &mut arr[..n];
+    if let Some(first) = slice.first_mut() {
+        first.0 = buf;
+    }
+}
+
+pub fn array_slice_index_mut_short_bad<'a, 's>(buf: &'a u8, short: &'s u8, n: usize) {
+    let mut arr = [Borrowed(buf), Borrowed(buf), Borrowed(buf), Borrowed(buf)];
+    let slice: &mut [Borrowed<'a>] = &mut arr[..n];
+    if let Some(first) = slice.first_mut() {
+        first.0 = short;
+    }
+}
+
+fn main() {}
+"#;
+        with_single_file_world(
+            "hr_deref_array_slice",
+            "/hr_deref/",
+            "/hr_deref/src/main.rs",
+            HR_DEREF_AND_ARRAY_SLICE,
+            |names, world, alloc| {
+                let bodies = world.bodies(alloc);
+                let by_name = |name: &str| {
+                    let Some(found) = bodies.iter().find_map(|&(body, _)| match body {
+                        BodyRef::Free(k) => (names.item_text(k).and_then(|item| item.name) == Some(name)).then_some(body),
+                        BodyRef::Member { is_trait: false, name: mname, .. } => (mname == name).then_some(body),
+                        BodyRef::Member { is_trait: true, .. } => None,
+                    }) else {
+                        panic!("missing fixture body {name}");
+                    };
+                    found
+                };
+
+                for name in [
+                    "holder_deref_mut_direct_ok",
+                    "holder_deref_mut_reborrow_ok",
+                    "array_slice_index_mut_ok",
+                ] {
+                    let (types, borrows) = world.check_borrows(by_name(name), alloc);
+                    assert!(types.is_clean(), "POSITIVE {name} types: {types:?}");
+                    assert!(borrows.is_clean(), "POSITIVE {name} borrows: {borrows:?}");
+                }
+
+                for name in [
+                    "holder_deref_mut_short_value_bad",
+                    "fn_holder_overwrite_short_bad",
+                    "array_slice_index_mut_short_bad",
+                ] {
+                    let (types, bad) = world.check_borrows(by_name(name), alloc);
+                    assert!(types.is_clean(), "NEGATIVE {name} types: {types:?}");
+                    assert!(bad.refused.is_none(), "NEGATIVE {name} refused: {bad:?}");
+                    assert!(!bad.findings.is_empty(), "NEGATIVE {name} must report an outlives finding");
+                }
+            },
+        );
     }
 }

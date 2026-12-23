@@ -300,6 +300,16 @@ pub trait Facts {
         let _ = trait_;
         false
     }
+    /// Whether `trait_` is `core::ops::DerefMut`.
+    fn is_deref_mut_trait(&self, trait_: ItemKey) -> bool {
+        let _ = trait_;
+        false
+    }
+    /// Whether `trait_` is `core::ops::IndexMut`.
+    fn is_index_mut_trait(&self, trait_: ItemKey) -> bool {
+        let _ = trait_;
+        false
+    }
     /// The `AssocTyDef::item` key of associated type `trait_::name` (whose head record holds its
     /// item bounds such as `type Searcher<'a>: Searcher<'a>` or `type Structural: UniqueSet`).
     fn assoc_item(&self, trait_: ItemKey, name: Name) -> Option<ItemKey> {

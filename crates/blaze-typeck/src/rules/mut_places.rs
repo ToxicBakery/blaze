@@ -79,7 +79,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// module doc).
     pub(crate) fn mut_places(&mut self) -> Result<(), Stop> {
         let shared_deref = AdjustKind::Deref { overloaded: Some(Mutbl::Not) };
-        let any_deref = self.adjust.column::<1>().contains(&shared_deref);
+        let mut_deref = AdjustKind::Deref { overloaded: Some(Mutbl::Mut) };
+        let any_deref = self.adjust.column::<1>().iter().any(|&k| k == shared_deref || k == mut_deref);
         let any_index = self.expr_buckets.has(crate::expr_buckets::ExprArchetype::Index);
         if !any_deref && !any_index {
             return Ok(());
@@ -149,7 +150,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 None => self.checked_expr_ty(e)?,
             };
             *prev = Some(target);
-            if kind != shared_deref || !*mutable.get(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))? {
+            let is_already_mut = kind == AdjustKind::Deref { overloaded: Some(Mutbl::Mut) };
+            let is_upgrade = kind == shared_deref
+                && *mutable.get(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
+            if !is_already_mut && !is_upgrade {
                 continue;
             }
             let tr = match deref_mut {
@@ -165,8 +169,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             let source = self.try_structurally_resolve(source)?;
             let args = self.mk_list(&[source])?;
-            if self.ty.may_hold(Goal::Trait { trait_: tr, args }, &mut self.reads)? {
+            if is_already_mut {
+                // Coercion already registered `DerefMut`; export the selected row for borrow checking.
+                self.projected.try_push((e, tr, None, args)).map_err(|r| table_alloc(r.why))?;
+            } else if self.ty.may_hold(Goal::Trait { trait_: tr, args }, &mut self.reads)? {
                 self.register_trait(tr, args, Cause::Expr(e))?;
+                self.projected.try_push((e, tr, None, args)).map_err(|r| table_alloc(r.why))?;
                 self.adjust.set_kind(i, AdjustKind::Deref { overloaded: Some(Mutbl::Mut) });
             }
         }
@@ -220,6 +228,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let args = self.mk_list(&[self_ty, idx_ty])?;
             if self.ty.may_hold(Goal::Trait { trait_: tr, args }, &mut self.reads)? {
                 self.register_trait(tr, args, Cause::Expr(e))?;
+                self.projected.try_push((e, tr, None, args)).map_err(|r| table_alloc(r.why))?;
                 self.index_mut.try_push(e).map_err(|r| table_alloc(r.why))?;
             } else {
                 self.diag(DiagCode::IndexNotMut, At::Expr(e), About::found(self_ty));

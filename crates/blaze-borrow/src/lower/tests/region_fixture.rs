@@ -613,6 +613,12 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
     fn trait_relates_nothing(&self, trait_: ItemKey) -> bool {
         self.base.trait_relates_nothing(trait_)
     }
+    fn is_deref_mut_trait(&self, trait_: ItemKey) -> bool {
+        self.base.is_deref_mut_trait(trait_)
+    }
+    fn is_index_mut_trait(&self, trait_: ItemKey) -> bool {
+        self.base.is_index_mut_trait(trait_)
+    }
 }
 
 impl<F: LowerFacts> LowerFacts for WithRegions<'_, F> {

@@ -459,13 +459,17 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if traits.is_empty() {
             return Ok(false);
         }
-        // CALL_METHODS is fixed, so scanning the bounds stays linear.
-        for method in &super::closure::CALL_METHODS {
-            if self.lang(method.trait_)?.is_some_and(|key| traits.contains(&key)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let [m0, m1, m2, m3, m4, m5] = &super::closure::CALL_METHODS;
+        let k0 = self.lang(m0.trait_)?;
+        let k1 = self.lang(m1.trait_)?;
+        let k2 = self.lang(m2.trait_)?;
+        let k3 = self.lang(m3.trait_)?;
+        let k4 = self.lang(m4.trait_)?;
+        let k5 = self.lang(m5.trait_)?;
+        Ok(traits.iter().copied().any(|key| {
+            let key = Some(key);
+            key == k0 || key == k1 || key == k2 || key == k3 || key == k4 || key == k5
+        }))
     }
 
     // Instantiation can hide a declared Fn bound behind an opaque receiver.

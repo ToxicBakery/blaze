@@ -35,7 +35,7 @@ use crate::ids::{ExprId, FnPtrHeader, ItemKey, LangItem, List, Mutbl, Name, PatI
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, PendingClosure, Then};
 use crate::portable::{PNode, PTy, PTys};
 use crate::ty::{Cause, ClosureKind, Goal, Obligation, Ty, TyList, TyView, TypeCtx, Var, VarKind};
-use crate::world::{PClause, World};
+use crate::world::{ImplPolarity, PClause, Shape, World};
 
 /// A capture walk's usage: the expression's value is taken (moved, or copied when `Copy`).
 pub(super) const USE_MOVE: u8 = 2;
@@ -287,24 +287,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let mut seeds = crate::scratch_vec(self.alloc);
                 let mut direct_projs = crate::scratch_vec(self.alloc);
                 self.pending_var_goals(var, fn_traits, output, &mut seeds, &mut direct_projs)?;
-                if seeds.is_empty() {
-                    return Ok(None);
+                if !seeds.is_empty() {
+                    let (found_fn, elab_out) = self.elaborate_fn_supertraits(&seeds, fn_traits, output, None)?;
+                    if let Some(sfn) = found_fn {
+                        let (out, out_prov) = match elab_out {
+                            Some(o) => (Some(o.ty), Some(o)),
+                            None => (self.matching_proj_output(&direct_projs, sfn.inputs)?, None),
+                        };
+                        let from = self.supertrait_sig_from(sfn, out_prov, once_trait, output, SigFrom::Inferred)?;
+                        return Ok(Some(Expected {
+                            inputs: sfn.inputs,
+                            output: out,
+                            from,
+                            kind: Some(sfn.kind),
+                        }));
+                    }
                 }
-                let (found_fn, elab_out) = self.elaborate_fn_supertraits(&seeds, fn_traits, output, None)?;
-                let Some(sfn) = found_fn else {
-                    return Ok(None);
-                };
-                let (out, out_prov) = match elab_out {
-                    Some(o) => (Some(o.ty), Some(o)),
-                    None => (self.matching_proj_output(&direct_projs, sfn.inputs)?, None),
-                };
-                let from = self.supertrait_sig_from(sfn, out_prov, once_trait, output, SigFrom::Inferred)?;
-                Ok(Some(Expected {
-                    inputs: sfn.inputs,
-                    output: out,
-                    from,
-                    kind: Some(sfn.kind),
-                }))
+                self.wrapper_impl_closure_hint(var, fn_traits, output)
             }
         }
     }
@@ -638,6 +637,256 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
         Ok((found_fn, out))
+    }
+
+    /// Deduces a closure signature through a single wrapper ADT obligation such as
+    /// `Wrapper<.., ?F, ..>: Tr` when `Tr` has a unique matching positive impl whose
+    /// where-clauses bind `?F: Fn*<Args>`.
+    fn wrapper_impl_closure_hint(
+        &mut self,
+        var: Ty,
+        fn_traits: [ItemKey; 3],
+        output_name: Name,
+    ) -> Result<Option<Expected>, Stop> {
+        const MAX_WRAPPER_GOALS: usize = 16;
+        const MAX_WRAPPER_IMPLS: usize = 64;
+        let sized = self.lang(LangItem::Sized)?;
+        let [_, _, once_trait] = fn_traits;
+        let mut obs = crate::scratch_vec::<Obligation>(self.alloc);
+        self.ty.pending_obligations(&mut obs, self.alloc)?;
+        let mut checked_goals = 0usize;
+        for &ob in obs.iter() {
+            let Goal::Trait { trait_, args } = ob.goal else { continue };
+            if sized == Some(trait_) || fn_traits.contains(&trait_) || self.ty.list_len(args) == 0 {
+                continue;
+            }
+            let self_ty = self.ty.shallow_resolve(self.ty.list_get(args, 0));
+            let TyView::Adt(adt_key, adt_args) = self.view(self_ty) else { continue };
+            let adt_len = self.ty.list_len(adt_args);
+            let mut found_slot = None;
+            for i in 0..adt_len {
+                if self.ty.shallow_resolve(self.ty.list_get(adt_args, i)) == var {
+                    found_slot = Some(i);
+                    break;
+                }
+            }
+            let Some(arg_i) = found_slot else { continue };
+            checked_goals += 1;
+            if checked_goals > MAX_WRAPPER_GOALS {
+                break;
+            }
+            // Count every matching positive impl across both ADT and blanket buckets.
+            // Stop as soon as two candidates match or the cap is exceeded.
+            let mut unique_imp: Option<ItemKey> = None;
+            let mut matched = 0usize;
+            let mut scanned = 0usize;
+            let mut earlier: &[ItemKey] = &[];
+            let mut capped = false;
+            for bucket in crate::impl_tree::impl_buckets(Shape::Adt(adt_key)) {
+                let impls = self.reads.impls_of(trait_, bucket)?;
+                for imp in crate::instance::unique_impls(impls, earlier, self.alloc) {
+                    scanned += 1;
+                    if scanned > MAX_WRAPPER_IMPLS {
+                        capped = true;
+                        break;
+                    }
+                    let Some(header) = self.reads.impl_header(imp)? else { continue };
+                    if header.polarity != ImplPolarity::Positive || header.trait_ != Some(trait_) {
+                        continue;
+                    }
+                    let snap = self.snapshot();
+                    let ok = self.match_wrapper_impl_header(imp, &header, adt_key, adt_args, args)?.is_some();
+                    self.rollback_to(snap);
+                    if ok {
+                        matched += 1;
+                        if matched > 1 {
+                            unique_imp = None;
+                            break;
+                        }
+                        unique_imp = Some(imp);
+                    }
+                }
+                if capped || matched > 1 {
+                    break;
+                }
+                earlier = impls;
+            }
+            if capped || matched != 1 {
+                continue;
+            }
+            let Some(imp) = unique_imp else { continue };
+            let Some(header) = self.reads.impl_header(imp)? else { continue };
+            let PNode::Adt(hk, self_args) = header.types.node(header.self_ty)? else { continue };
+            if hk != adt_key {
+                continue;
+            }
+            let raw_self = header.types.list(self_args)?;
+            let Some(&f_pt) = raw_self.get(crate::u32_to_usize(arg_i)) else { continue };
+            let PNode::Param(f_param) = header.types.node(f_pt)? else { continue };
+            let preds = self.reads.predicates(imp)?;
+            let has_fn_clause = preds.clauses.iter().any(|&clause| {
+                let PClause::Trait { trait_: st, args: sa } = clause else { return false };
+                if !fn_traits.contains(&st) {
+                    return false;
+                }
+                let Ok(raw) = preds.types.list(sa) else { return false };
+                matches!(raw, &[first, _] if matches!(preds.types.node(first), Ok(PNode::Param(p)) if p == f_param))
+            });
+            if !has_fn_clause {
+                continue;
+            }
+            let snap = self.snapshot();
+            let Some(imp_args) = self.match_wrapper_impl_header(imp, &header, adt_key, adt_args, args)? else {
+                self.rollback_to(snap);
+                continue;
+            };
+            let mut found_fn: Option<(TyList, ClosureKind)> = None;
+            let mut projs = crate::scratch_vec::<(TyList, Ty)>(self.alloc);
+            for &clause in preds.clauses {
+                match clause {
+                    PClause::Trait { trait_: st, args: sa } => {
+                        let Some(ti) = fn_traits.iter().position(|&k| k == st) else { continue };
+                        let raw = preds.types.list(sa)?;
+                        let &[first, arg_pt] = raw else { continue };
+                        if preds.types.node(first)? != PNode::Param(f_param) {
+                            continue;
+                        }
+                        let arg_ty = self.lower(preds.types, arg_pt, Lower::NormalizedArgs(imp_args), Cause::Body)?;
+                        let arg_ty = self.ty.shallow_resolve(arg_ty);
+                        if let TyView::Tuple(inputs) = self.view(arg_ty) {
+                            let kind = match ti {
+                                0 => ClosureKind::Fn,
+                                1 => ClosureKind::FnMut,
+                                _ => ClosureKind::FnOnce,
+                            };
+                            match found_fn {
+                                None => found_fn = Some((inputs, kind)),
+                                Some((prev_in, prev_kind)) if prev_in == inputs && kind < prev_kind => {
+                                    found_fn = Some((inputs, kind));
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                    PClause::Projection { trait_: pt, args: pa, name, term }
+                        if pt == once_trait && name == output_name =>
+                    {
+                        let raw = preds.types.list(pa)?;
+                        let &[first, arg_pt] = raw else { continue };
+                        if preds.types.node(first)? != PNode::Param(f_param) {
+                            continue;
+                        }
+                        let arg_ty = self.lower(preds.types, arg_pt, Lower::NormalizedArgs(imp_args), Cause::Body)?;
+                        let arg_ty = self.ty.shallow_resolve(arg_ty);
+                        if let TyView::Tuple(proj_in) = self.view(arg_ty) {
+                            let out_ty = self.lower(preds.types, term, Lower::NormalizedArgs(imp_args), Cause::Body)?;
+                            with alloc = self.alloc { projs.try_push((proj_in, out_ty)) }
+                                .map_err(|r| table_alloc(r.why))?;
+                        }
+                    }
+                    PClause::Projection { .. } | PClause::Const { .. } | PClause::TypeOutlives { .. }
+                    | PClause::RegionOutlives { .. } | PClause::ForFields { .. } | PClause::RowLacks { .. } => {}
+                }
+            }
+            let Some((inputs, kind)) = found_fn else {
+                self.rollback_to(snap);
+                continue;
+            };
+            let output = self.matching_proj_output(&projs, inputs)?;
+            return Ok(Some(Expected {
+                inputs,
+                output,
+                from: SigFrom::Inferred,
+                kind: Some(kind),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Instantiates `imp`'s header with fresh generic arguments and unifies it against
+    /// `args` (`[Adt(adt_key, adt_args), trait_args..]`). Unifies non-alias slots first so
+    /// associated type projections in later slots can normalize against bound parameters.
+    fn match_wrapper_impl_header(
+        &mut self,
+        imp: ItemKey,
+        header: &crate::world::ImplHeader<'_>,
+        adt_key: ItemKey,
+        adt_args: TyList,
+        args: TyList,
+    ) -> Result<Option<TyList>, Stop> {
+        let raw_targs = header.types.list(header.trait_args.list())?;
+        if raw_targs.len().checked_add(1) != Some(crate::u32_to_usize(self.ty.list_len(args))) {
+            return Ok(None);
+        }
+        let imp_args = self.fresh_generic_args(imp, 0, header.generics)?;
+        if let PNode::Adt(hk, self_args) = header.types.node(header.self_ty)? {
+            if hk != adt_key {
+                return Ok(None);
+            }
+            let raw_self = header.types.list(self_args)?;
+            if raw_self.len() != crate::u32_to_usize(self.ty.list_len(adt_args)) {
+                return Ok(None);
+            }
+            // Pass 1: unify non-alias ADT and trait slots to bind impl type parameters.
+            for (i, &pt) in raw_self.iter().enumerate() {
+                if matches!(header.types.node(pt)?, PNode::Alias { .. }) {
+                    continue;
+                }
+                let Ok(slot) = u32::try_from(i) else { return Ok(None) };
+                let lhs = self.lower(header.types, pt, Lower::NormalizedArgs(imp_args), Cause::Body)?;
+                if !self.unify(lhs, self.ty.list_get(adt_args, slot))? {
+                    return Ok(None);
+                }
+            }
+            for (i, &pt) in raw_targs.iter().enumerate() {
+                if matches!(header.types.node(pt)?, PNode::Alias { .. }) {
+                    continue;
+                }
+                let Some(slot) = u32::try_from(i).ok().and_then(|v| v.checked_add(1)) else { return Ok(None) };
+                let lhs = self.lower(header.types, pt, Lower::NormalizedArgs(imp_args), Cause::Body)?;
+                if !self.unify(lhs, self.ty.list_get(args, slot))? {
+                    return Ok(None);
+                }
+            }
+            // Pass 2: normalize and unify alias slots now that earlier parameters are bound.
+            for (i, &pt) in raw_self.iter().enumerate() {
+                if !matches!(header.types.node(pt)?, PNode::Alias { .. }) {
+                    continue;
+                }
+                let Ok(slot) = u32::try_from(i) else { return Ok(None) };
+                let lhs = self.lower(header.types, pt, Lower::NormalizedArgs(imp_args), Cause::Body)?;
+                let lhs = self.try_structurally_resolve(lhs)?;
+                let rhs = self.try_structurally_resolve(self.ty.list_get(adt_args, slot))?;
+                if !self.unify(lhs, rhs)? {
+                    return Ok(None);
+                }
+            }
+            for (i, &pt) in raw_targs.iter().enumerate() {
+                if !matches!(header.types.node(pt)?, PNode::Alias { .. }) {
+                    continue;
+                }
+                let Some(slot) = u32::try_from(i).ok().and_then(|v| v.checked_add(1)) else { return Ok(None) };
+                let lhs = self.lower(header.types, pt, Lower::NormalizedArgs(imp_args), Cause::Body)?;
+                let lhs = self.try_structurally_resolve(lhs)?;
+                let rhs = self.try_structurally_resolve(self.ty.list_get(args, slot))?;
+                if !self.unify(lhs, rhs)? {
+                    return Ok(None);
+                }
+            }
+        } else {
+            let lhs = self.lower(header.types, header.self_ty, Lower::NormalizedArgs(imp_args), Cause::Body)?;
+            if !self.unify(lhs, self.ty.list_get(args, 0))? {
+                return Ok(None);
+            }
+            for (i, &pt) in raw_targs.iter().enumerate() {
+                let Some(slot) = u32::try_from(i).ok().and_then(|v| v.checked_add(1)) else { return Ok(None) };
+                let lhs = self.lower(header.types, pt, Lower::NormalizedArgs(imp_args), Cause::Body)?;
+                if !self.unify(lhs, self.ty.list_get(args, slot))? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(imp_args))
     }
 
     /// The first `(proj_inputs, term)` whose `proj_inputs` can unify with `inputs`.

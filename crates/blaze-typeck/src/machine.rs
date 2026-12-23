@@ -1882,7 +1882,17 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     pub(crate) fn coerce_many_complete(&mut self, site: u32) -> Result<Ty, Stop> {
         let cm = self.checked_coerce_site(site)?;
         let final_ty = match cm.final_ty {
-            Some(t) => t,
+            Some(t) => {
+                // Record an unresolved target variable as diverging when any `!` arm
+                // coerces into it (matching `coerce` and `demand_has_type`).
+                if cm.first_never != u32::MAX {
+                    let resolved = self.ty.shallow_resolve(t);
+                    if self.is_ty_var(resolved) && self.active_inferred_err_var() != Some(resolved) {
+                        self.diverging.push(resolved);
+                    }
+                }
+                t
+            }
             None if cm.first_never != u32::MAX => {
                 let expected = self.ty.shallow_resolve(cm.expected);
                 if self.is_err(expected) {

@@ -574,15 +574,9 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             let kind = f.how;
             let Ok(field) = u32::try_from(k) else { return self.refuse(Form::Bound, block) };
             let l = Local(1 + field); // field < nu and nu + 1 fits.
-            let first = self.origs.len();
             // Polling owns the environment just like an FnOnce call.
             let through = Self::field_through(kind, ClosureKind::FnOnce).0;
             self.bind_upvar(block, field, f, through)?;
-            // Captures are the first locals laid, so their position is the origin row.
-            for o in first..self.origs.len() {
-                let Ok(slot) = u32::try_from(o) else { return self.refuse(Form::Bound, block) };
-                emit((self.origs[o], External::Capture(slot)));
-            }
             self.vars.push(l);
         }
         // The return place is the block output, with one placeholder per position.
@@ -604,17 +598,21 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         // body's actual requirements instead of assuming every capture outlives every
         // output. An async fn root uses its written signature in either grain.
         let owner_slots = !is_async_fn_root && <R::Grain as crate::lower::grain::Grain>::SLOTS;
-        for (k, o) in (upvar_origins..all).enumerate() {
-            let Ok(slot) = u32::try_from(k) else { return self.refuse(Form::Bound, block) };
-            let external = if owner_slots { External::SigOwner(slot) } else { External::Sig };
-            emit((self.origs[o], external));
-        }
         if is_async_fn_root {
             self.async_fn_root(block)?;
         } else if R::RELATES && !owner_slots {
             // Only the erased witness uses positions. It consumes no region facts.
             // A checking rule must carry output slots for the maker to prove.
             return self.refuse(Form::SigUnaligned, block);
+        }
+        for o in 0..upvar_origins {
+            let Ok(slot) = u32::try_from(o) else { return self.refuse(Form::Bound, block) };
+            emit((self.origs[o], External::Capture(slot)));
+        }
+        for (k, o) in (upvar_origins..all).enumerate() {
+            let Ok(slot) = u32::try_from(k) else { return self.refuse(Form::Bound, block) };
+            let external = if owner_slots { External::SigOwner(slot) } else { External::Sig };
+            emit((self.origs[o], external));
         }
         // Async closure parameters: allocated as locals past `flow.args` so `blaze_flow::saved`
         // tracks whether each parameter crosses a suspension and `parts_with` includes saved
@@ -1014,9 +1012,10 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Low
             if laid.len() != crate::index32(n) {
                 return self.refuse(Form::SigPositionsUnaligned { positions: crate::index32(n), regions: laid.len(), site: crate::lower::SigSite::Count { input } }, block);
             }
-            self.bind_async_regions(start, &laid, false, block)?;
+            let Ok(local_id) = u32::try_from(1 + k) else { return self.refuse(Form::Bound, block) };
+            self.bind_async_regions(start, &laid, false, Some((Local(local_id), self.local_ty[1 + k])), block)?;
         }
-        self.bind_async_regions(out_start, &written, true, block)?;
+        self.bind_async_regions(out_start, &written, true, None, block)?;
         // The implied bounds of the captures' and the value's types (`&'a T`: `T: 'a`).
         let mut ranges: ScratchVec<(u32, u32), A> = ScratchVec::new_in(self.alloc);
         for l in 0..=self.env_now.len() {
@@ -1032,12 +1031,46 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Low
 
     /// Lay each signature region over a slot of a capture or the return place.
     /// A hidden position gets a placeholder of its own, as in `Lower::signature`.
-    fn bind_async_regions(&mut self, start: u32, laid: &[Option<Region>], output: bool, block: ExprId) -> Result<(), Refusal> {
+    fn bind_async_regions(
+        &mut self,
+        start: u32,
+        laid: &[Option<Region>],
+        output: bool,
+        capture_local: Option<(Local, TyD)>,
+        block: ExprId,
+    ) -> Result<(), Refusal> {
         let origins = self.origin_range(start, laid.len(), block)?;
+        let mut live_mask = ScratchVec::new_in(self.alloc);
+        if !output
+            && self.facts.fn_binders()
+            && laid.iter().any(|r| matches!(r, Some(Region::Late { .. })))
+        {
+            if let Some((_, ty)) = capture_local {
+                self.origin_live_mask(ty, &mut live_mask, block)?;
+            }
+        }
         // As in signature(), a higher-ranked result is universally quantified.
         // Its bound lifetimes must not share an input's existential with the same index.
         let mut late = blaze_own::BTreeMap::new_in(self.alloc);
-        for (j, &r) in origins.zip(laid.iter()) {
+        for (idx, (j, &r)) in origins.zip(laid.iter()).enumerate() {
+            if !output && self.facts.fn_binders() {
+                if let Some(r @ Region::Late { .. }) = r {
+                    // Input higher-ranked binders are existential, as in `signature_bind_origins`.
+                    // Replace the capture's rigid placeholder directly so body uses do not
+                    // force two rigid placeholders to outlive each other.
+                    let u = self.universal(r);
+                    let Some(slot) = self.origs.get_mut(j) else { return self.refuse(Form::Malformed, block) };
+                    *slot = u;
+                    if let Some((l, _)) = capture_local {
+                        match live_mask.get(idx).copied().unwrap_or(crate::lower::OriginLive::Full) {
+                            crate::lower::OriginLive::Full => self.b.mentions(l.0, u),
+                            crate::lower::OriginLive::NoDrop => self.b.mentions_no_drop(l.0, u),
+                            crate::lower::OriginLive::None => {}
+                        }
+                    }
+                    continue;
+                }
+            }
             let u = match r {
                 Some(r @ Region::Late { .. }) if output && self.facts.fn_binders() => {
                     if let Some(&o) = late.get(&r) {

@@ -1339,9 +1339,6 @@ fn mut_empty_slice_index_is_promoted_and_non_empty_is_not() {
 /// - Negative: `&[-CONST_I32]` (may overflow on `i32::MIN`) and `&[-local]` do not promote.
 #[test]
 fn unary_neg_and_not_constant_promotion() {
-    use crate::body::{Expr, IntSuffix, UnOp};
-    use crate::ids::{FloatTy, IntTy};
-
     let mut fx = Fx::new();
     let sized = fx.tr("Sized", 1, Default::default(), &[]);
     fx.lang(LangItem::Sized, sized);
@@ -1350,8 +1347,8 @@ fn unary_neg_and_not_constant_promotion() {
     let freeze = fx.tr("Freeze", 1, Default::default(), &[]);
     fx.auto(freeze);
     fx.lang(LangItem::Freeze, freeze);
-    let f64_ = fx.ty(PNode::Float(FloatTy::F64));
-    let i32_ = fx.ty(PNode::Int(IntTy::I32));
+    let f64_ = fx.ty(PNode::Float(crate::ids::FloatTy::F64));
+    let i32_ = fx.ty(PNode::Int(crate::ids::IntTy::I32));
     let u32_ = fx.ty(PNode::Uint(UintTy::U32));
     let slice_f64_ty = fx.ty(PNode::Slice(f64_));
     let slice_f64 = fx.r(Mutbl::Not, slice_f64_ty);
@@ -1369,9 +1366,9 @@ fn unary_neg_and_not_constant_promotion() {
     // Positive 1: `&[0.5_f64, -1.0]` promotes.
     {
         let mut bb = Bb::new();
-        let a = bb.float(Some(FloatTy::F64));
+        let a = bb.float(Some(crate::ids::FloatTy::F64));
         let b = bb.float(None);
-        let neg_b = bb.e(Expr::Unary { op: UnOp::Neg, operand: b });
+        let neg_b = bb.e(crate::body::Expr::Unary { op: crate::body::UnOp::Neg, operand: b });
         let arr = bb.array(&[a, neg_b]);
         let r = bb.borrow(Mutbl::Not, arr);
         let root = bb.block(&[], Some(r));
@@ -1383,8 +1380,8 @@ fn unary_neg_and_not_constant_promotion() {
     // Positive 2: `&[-1_i32]` promotes.
     {
         let mut bb = Bb::new();
-        let one = bb.int(Some(IntSuffix::Int(IntTy::I32)));
-        let neg_one = bb.e(Expr::Unary { op: UnOp::Neg, operand: one });
+        let one = bb.int(Some(crate::body::IntSuffix::Int(crate::ids::IntTy::I32)));
+        let neg_one = bb.e(crate::body::Expr::Unary { op: crate::body::UnOp::Neg, operand: one });
         let arr = bb.array(&[neg_one]);
         let r = bb.borrow(Mutbl::Not, arr);
         let root = bb.block(&[], Some(r));
@@ -1396,8 +1393,8 @@ fn unary_neg_and_not_constant_promotion() {
     // Positive 3: `&[!0_u32]` promotes.
     {
         let mut bb = Bb::new();
-        let zero = bb.int(Some(IntSuffix::Uint(UintTy::U32)));
-        let not_zero = bb.e(Expr::Unary { op: UnOp::Not, operand: zero });
+        let zero = bb.int(Some(crate::body::IntSuffix::Uint(UintTy::U32)));
+        let not_zero = bb.e(crate::body::Expr::Unary { op: crate::body::UnOp::Not, operand: zero });
         let arr = bb.array(&[not_zero]);
         let r = bb.borrow(Mutbl::Not, arr);
         let root = bb.block(&[], Some(r));
@@ -1410,7 +1407,7 @@ fn unary_neg_and_not_constant_promotion() {
     {
         let mut bb = Bb::new();
         let k = bb.path(&["CONST_I32"]);
-        let neg_k = bb.e(Expr::Unary { op: UnOp::Neg, operand: k });
+        let neg_k = bb.e(crate::body::Expr::Unary { op: crate::body::UnOp::Neg, operand: k });
         let arr = bb.array(&[neg_k]);
         let r = bb.borrow(Mutbl::Not, arr);
         let root = bb.block(&[], Some(r));
@@ -1424,7 +1421,7 @@ fn unary_neg_and_not_constant_promotion() {
         let mut bb = Bb::new();
         let p = bb.param("local");
         let l = bb.local(p);
-        let neg_l = bb.e(Expr::Unary { op: UnOp::Neg, operand: l });
+        let neg_l = bb.e(crate::body::Expr::Unary { op: crate::body::UnOp::Neg, operand: l });
         let arr = bb.array(&[neg_l]);
         let r = bb.borrow(Mutbl::Not, arr);
         let root = bb.block(&[], Some(r));

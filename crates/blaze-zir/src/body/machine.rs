@@ -5804,7 +5804,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn fn_decoration(&self, kind: SyntaxKind, range: Range) -> SyntaxKind {
-        if range.get(self.text()).is_some_and(|text| {
+        let whole = self.text();
+        if range.get(whole).is_some_and(|raw| {
+            // Strip a CRLF trailing CR from line doc comments before re-lexing
+            // because rustc_lexer ends line comments before LF.
+            let text = if kind == DOC_COMMENT && raw.starts_with("//") {
+                let followed_by_lf = whole.as_bytes().get(u32_to_usize(range.end)) == Some(&b'\n');
+                parser::line_break::line_comment_text(raw, followed_by_lf)
+            } else {
+                raw
+            };
             parser::valid_fn_decoration(kind, crate::parser_edition(self.edition), text)
         }) {
             kind
@@ -6459,6 +6468,31 @@ mod verification_tests {
             assert_eq!(view.fn_mode(), FnMode::Exec);
         }
         assert!(body.view().body().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn crlf_line_doc_comment_keeps_fn_signature_and_rejects_bare_cr() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ok_src = "/// Doc line\r\npub fn generate(x: usize) -> usize { x }\r\n";
+        let sig = lower_signature(ok_src, Edition::E2024, &mut Verify, alloc).map_err(|_| "signature")?;
+        let body = lower_body(ok_src, Edition::E2024, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
+        assert!(sig.view().diags.is_empty(), "CRLF doc comment must produce zero signature diagnostics");
+        assert!(body.view().diags.is_empty(), "CRLF doc comment must produce zero body diagnostics");
+        assert_eq!(sig.view().list(super::head::PARAMS).len, 1);
+        assert!(sig.view().head_opt(super::head::TY).is_some());
+        assert!(body.view().body().is_some());
+
+        for bad_src in [
+            "/// bare\rcr\r\npub fn f(x: usize) -> usize { x }\r\n",
+            "/// eof bare cr\r",
+        ] {
+            let sig = lower_signature(bad_src, Edition::E2024, &mut Verify, alloc).map_err(|_| "bad signature")?;
+            assert!(
+                sig.view().diags().any(|d| matches!(d, Ok(diag) if diag.kind == super::DiagKind::Syntax)),
+                "bare CR must still emit a syntax diagnostic: {bad_src:?}",
+            );
+        }
         Ok(())
     }
 

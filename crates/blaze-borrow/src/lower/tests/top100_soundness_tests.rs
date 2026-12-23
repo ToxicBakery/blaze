@@ -49,6 +49,8 @@ struct Top100World {
     drop_args: Vec<(ItemKey, &'static [bool])>,
     drop_strict: Vec<(ItemKey, &'static [bool])>,
     from_trait: Option<ItemKey>,
+    deref_mut_trait: Option<ItemKey>,
+    index_mut_trait: Option<ItemKey>,
 }
 
 impl Top100World {
@@ -78,6 +80,8 @@ impl Top100World {
                 drop_args: Vec::new(),
                 drop_strict: Vec::new(),
                 from_trait: None,
+                deref_mut_trait: None,
+                index_mut_trait: None,
             },
             |world| {
                 with alloc = test_alloc() { world.free(); }
@@ -165,6 +169,12 @@ impl Facts for Top100World {
     }
     fn is_fn_trait(&self, trait_: ItemKey) -> bool {
         self.fn_traits.contains(&trait_)
+    }
+    fn is_deref_mut_trait(&self, trait_: ItemKey) -> bool {
+        self.deref_mut_trait == Some(trait_)
+    }
+    fn is_index_mut_trait(&self, trait_: ItemKey) -> bool {
+        self.index_mut_trait == Some(trait_)
     }
     fn field(&self, adt: ItemKey, variant: u32, name: Name) -> Option<u32> {
         self.fields.iter().find(|&&(k, v, n, _)| k == adt && v == variant && n == name).map(|&(_, _, _, i)| i)
@@ -477,6 +487,108 @@ fn pin_deref_forwarding_maps_target_slots_exact_without_coarse_deref_target() {
     let bad_mut = run_case(Case::MutWriteBad);
     assert!(matches!(bad_mut, Err(Refusal { form: Form::CalleeUnknown, .. })),
         "expected refusal before region checking without a selected DerefMut impl, got {bad_mut:?}");
+}
+
+#[test]
+fn deref_mut_selected_impl_proves_sound_and_rejects_unsound() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        WriteOk,
+        WriteBadOutlives,
+    }
+
+    fn run_case(case: Case) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let deref_tr = fx.tr("Deref", 1, Default::default(), &["Target"]);
+        fx.lang(LangItem::Deref, deref_tr);
+        let deref_mut_tr = fx.tr("DerefMut", 1, Default::default(), &[]);
+        fx.lang(LangItem::DerefMut, deref_mut_tr);
+
+        let s_k = fx.strukt("S", 0, &[]);
+        let st = fx.adt(s_k, &[]);
+        let rs = fx.r(Mutbl::Not, st);
+        let unit = fx.unit();
+
+        let p0 = fx.param(0);
+        let guard_k = fx.strukt("Guard", 1, &[]);
+        let guard_p0 = fx.adt(guard_k, &[p0]);
+        let guard_deref = fx.imp(
+            "impl<'a, T> Deref for Guard<'a, T> { type Target = T; }",
+            1,
+            guard_p0,
+            Some((deref_tr, &[])),
+            &[("Target", p0)],
+            Default::default(),
+        );
+        let guard_deref_mut = fx.imp(
+            "impl<'a, T> DerefMut for Guard<'a, T>",
+            1,
+            guard_p0,
+            Some((deref_mut_tr, &[])),
+            &[],
+            Default::default(),
+        );
+
+        let guard_rs = fx.adt(guard_k, &[rs]);
+        let rmut_guard_rs = fx.r(Mutbl::Mut, guard_rs);
+        let f = match case {
+            Case::WriteOk => fx.func("write_ok", 0, &[rmut_guard_rs, rs], unit, Default::default()),
+            Case::WriteBadOutlives => fx.func("write_bad", 0, &[rmut_guard_rs, rs], unit, Default::default()),
+        };
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(s_k, 0);
+        decls.adt(guard_k, 1);
+        decls.trait_(deref_tr, 0);
+        decls.trait_(deref_mut_tr, 0);
+        decls.alias(deref_tr, "Target", 0);
+        decls.imp(guard_deref, ImplHead { lifetimes: 1, outlives: &[], self_ty: guard_p0, self_slots: &[P0], trait_ref: Some((deref_tr, &[], &[])) });
+        decls.impl_assoc(guard_deref, "Target", p0, &[]);
+        decls.imp(guard_deref_mut, ImplHead { lifetimes: 1, outlives: &[], self_ty: guard_p0, self_slots: &[P0], trait_ref: Some((deref_mut_tr, &[], &[])) });
+
+        match case {
+            Case::WriteOk => {
+                // fn write_ok<'p, 'a, 'b>(g: &'p mut Guard<'a, &'b S>, long: &'b S)
+                decls.func(f, FnHead { lifetimes: 3, late: &[0, 1, 2], outlives: &[], inputs: &[rmut_guard_rs, rs], output: unit, slots: &[P0, P1, P2, P2] });
+            }
+            Case::WriteBadOutlives => {
+                // fn write_bad<'p, 'a, 'b>(g: &'p mut Guard<'a, &'b S>, short: &'a S)
+                decls.func(f, FnHead { lifetimes: 3, late: &[0, 1, 2], outlives: &[], inputs: &[rmut_guard_rs, rs], output: unit, slots: &[P0, P1, P2, P1] });
+            }
+        }
+
+        let mut world = Top100World::guarded();
+        with alloc = test_alloc() {
+            world.adts.push((guard_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+            world.variances.push((s_k, &[]));
+            world.variances.push((guard_k, &[Variance::Co, Variance::In]));
+            world.deref_impls.push((guard_k, guard_deref));
+            world.deref_mut_trait = Some(deref_mut_tr);
+        }
+
+        let mut b = Bb::new();
+        let pg = b.param("g");
+        let pv = b.param("val");
+        let lg = b.local(pg);
+        let d1 = b.deref_expr(lg);
+        let d2 = b.deref_expr(d1);
+        let lv = b.local(pv);
+        let asg = b.assign_expr(d2, lv);
+        let st_a = b.semi(asg);
+        let root = b.block(&[st_a], None);
+        run_world(&fx, &b, f, root, &world, &decls)
+    }
+
+    let ok = crate::must_ok(run_case(Case::WriteOk), "POSITIVE: sound DerefMut write must pass");
+    assert!(ok.lines.is_empty(), "POSITIVE: expected 0 findings, got {:?}", ok.lines);
+
+    let bad = crate::must_ok(run_case(Case::WriteBadOutlives), "NEGATIVE: unsound DerefMut write must check");
+    assert!(
+        bad.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE: expected UnprovenOutlives, got {:?}",
+        bad.lines,
+    );
 }
 
 /// 2. `Form::Bound` (`digest@0.11.3`, `block-buffer@0.12.1`): `InstCopy::Unknown` on an ADT

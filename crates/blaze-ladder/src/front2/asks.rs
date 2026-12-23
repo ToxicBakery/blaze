@@ -82,9 +82,10 @@ pub enum Asks {
 /// The one task id of a body's store: a store is one task's (its board is that task's alone).
 pub const ONE_TASK: TaskId = TaskId(0);
 
-/// The needs one body's board holds: past this, an ask is refused by name (`ClaimError::Full`,
-/// rule 18). Every head a body imports is one; a body of tempo imports a few hundred.
-pub const BOARD_SLOTS: u32 = 4096;
+/// The needs that one body board holds.
+/// Past this bound, an ask fails by name (`ClaimError::Full`, rule 18).
+/// Large functions can import more than 4096 heads and questions.
+pub const BOARD_SLOTS: u32 = 16384;
 
 /// Maker steps per ask: a seed is one step, so an ask never yields.
 const FUEL: u32 = 8;

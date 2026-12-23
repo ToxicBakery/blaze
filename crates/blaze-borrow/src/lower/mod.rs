@@ -1836,6 +1836,9 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     /// Rigid binders of projected fields, in allocation order. A by-value read
     /// instantiates these without changing the storage type of the interned place.
     field_binders: ScratchVec<Origin, A>,
+    /// Non-placeholder origins equated to a rigid field binder through a mutable borrow
+    /// or pinned read. Keys map to the canonical binder placeholder in `field_binders`.
+    field_binder_aliases: BTreeMap<Origin, Origin, A>,
     /// The placeholders of the body's type parameters met so far (param_outlives.rs).
     param_origs: Vec<ParamOrigin, A>,
     param_index: blaze_own::BTreeMap<u32, Origin, A>,
@@ -2343,6 +2346,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             copy_graph: OriginGraph::new_in(alloc),
             inner_bound_origs: ScratchVec::new_in(alloc),
             field_binders: ScratchVec::new_in(alloc),
+            field_binder_aliases: BTreeMap::new_in(alloc),
             param_origs: Vec::new_in(alloc),
             param_index: blaze_own::BTreeMap::new_in(alloc),
             param_implied: param_outlives::ParamBounds::new_in(alloc),
@@ -3820,6 +3824,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         res
     }
 
+    /// Return the canonical rigid placeholder in `field_binders` for `o`, if any.
+    pub(super) fn field_binder_of(&self, o: Origin) -> Option<Origin> {
+        if self.field_binders.is_empty() {
+            return None;
+        }
+        if self.field_binders.binary_search(&o).is_ok() {
+            return Some(o);
+        }
+        self.field_binder_aliases.get(&o).copied()
+    }
+
     /// Open a source field once per read. Repeated occurrences of one variable
     /// must still agree, e.g. the input and output of `for<'a> fn(&'a T) -> &'a T`.
     /// A mutable borrow uses `relate_by` directly so a write through the reference
@@ -3837,16 +3852,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         for (k, &v) in vs.iter().enumerate() {
             let o = self.origs[source.start + k];
             let is_pinned = pinned.get(k).copied().unwrap_or(v == Variance::In);
-            if is_pinned && self.field_binders.binary_search(&o).is_ok() {
-                instances.insert(o, o);
+            if is_pinned {
+                if let Some(root) = self.field_binder_of(o) {
+                    instances.insert(root, o);
+                }
             }
         }
         for (k, &v) in vs.iter().enumerate() {
-            let mut from = self.origs[source.start + k];
-            if self.field_binders.binary_search(&from).is_ok() {
-                from = *instances.entry(from).or_insert_with(|| self.b.origin(false));
+            let orig_from = self.origs[source.start + k];
+            let to = self.origs[target.start + k];
+            let mut from = orig_from;
+            if let Some(root) = self.field_binder_of(orig_from) {
+                from = *instances.entry(root).or_insert_with(|| self.b.origin(false));
+                let is_pinned = pinned.get(k).copied().unwrap_or(v == Variance::In);
+                if is_pinned && v == Variance::In && !self.b.is_placeholder(to) {
+                    self.field_binder_aliases.entry(to).or_insert(root);
+                }
             }
-            self.relate_one(from, self.origs[target.start + k], v);
+            self.relate_one(from, to, v);
         }
         Ok(())
     }
@@ -4036,6 +4059,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         if self.b.is_placeholder(o) {
             return self.field_binders.binary_search(&o).is_ok();
+        }
+        if self.field_binder_aliases.contains_key(&o) {
+            return true;
         }
         self.copy_graph.update(&self.b, &self.uni, &self.inner_bound_origs);
         self.copy_graph.rows[o.index()].2
@@ -4857,11 +4883,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         && self.facts.fn_binders();
                     let mut instances = BTreeMap::new_in(self.alloc);
                     for k in 0..pi.len {
-                        let mut a = self.origs[crate::index32(pi.start + k)];
-                        if open_binders && self.field_binders.binary_search(&a).is_ok() {
-                            a = *instances.entry(a).or_insert_with(|| self.b.origin(false));
-                        }
+                        let orig_a = self.origs[crate::index32(pi.start + k)];
+                        let mut a = orig_a;
                         let b = self.origs[crate::index32(ti.start + 1 + k)];
+                        if let Some(root) = self.field_binder_of(orig_a) {
+                            if open_binders {
+                                a = *instances.entry(root).or_insert_with(|| self.b.origin(false));
+                            } else if <R::Grain as grain::Grain>::SLOTS && k > 0 && !self.b.is_placeholder(b) {
+                                self.field_binder_aliases.entry(b).or_insert(root);
+                            }
+                        }
                         self.b.subset(a, b);
                         if <R::Grain as grain::Grain>::SLOTS && k > 0 {
                             self.b.subset(b, a);
@@ -4879,7 +4910,21 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             for v in vs.iter_mut() {
                                 *v = Variance::In;
                             }
-                            this.relate_by(pi.start, ti.start + 1, vs, e)
+                            this.relate_by(pi.start, ti.start + 1, vs, e)?;
+                            if !this.field_binders.is_empty() && this.facts.fn_binders() {
+                                let src = this.origin_range(pi.start, vs.len(), e)?;
+                                let dst = this.origin_range(ti.start + 1, vs.len(), e)?;
+                                for (i, j) in src.zip(dst) {
+                                    let a = this.origs[i];
+                                    let b = this.origs[j];
+                                    if let Some(root) = this.field_binder_of(a) {
+                                        if !this.b.is_placeholder(b) {
+                                            this.field_binder_aliases.entry(b).or_insert(root);
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
                         } else {
                             this.relate_read_by(pi.start, ti.start + 1, vs, pty, e)
                         }
@@ -8803,6 +8848,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         generic_call::ImplAssocSlot::Static => this.universal(Region::Static),
                     };
                     this.relate_one(from, to, variance);
+                    if variance == Variance::In && !this.b.is_placeholder(to) {
+                        if let Some(root) = this.field_binder_of(from) {
+                            this.field_binder_aliases.entry(to).or_insert(root);
+                        }
+                    }
                 } else {
                     // An unmapped target can also contain a fixed 'static
                     // slot. Covariance discharges it automatically.
