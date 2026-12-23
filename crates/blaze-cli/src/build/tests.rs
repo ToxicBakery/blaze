@@ -3805,6 +3805,7 @@ fn export_completeness_fixture(
                     false,
                     false,
                     crate::code_pool::FailurePolicy::KeepGoing,
+                    false,
                     select_incremental_layout(false, true),
                     blaze_api::LinkMode::Incremental,
                     blaze_api::LtoMode::Thin,

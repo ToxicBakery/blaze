@@ -65,7 +65,7 @@ use crate::run_parent::{
 };
 use crate::test_cache::{
     EnteredFn, StdPurityGrant, check_datum_purity_detail, check_record_purity_detail, check_record_purity_with_grant,
-    format_purity_detail,
+    datum_uses_dso_bound_symbol, format_purity_detail, record_uses_dso_bound_symbol,
 };
 use crate::test_loop::SuiteId;
 
@@ -134,6 +134,7 @@ struct CachedDatum {
     unkeyed: bool,
     purity: Result<(), NotKept>,
     purity_detail: Option<Covariant<'static, String>>,
+    needs_dso_native: bool,
 }
 
 /// Cached function publication resolved once per suite.
@@ -147,6 +148,7 @@ pub(crate) struct CachedPub {
     pub lands: bool,
     pub purity: Result<(), NotKept>,
     pub purity_detail: Option<Covariant<'static, String>>,
+    pub needs_dso_native: bool,
     pub entered: Option<CachedEntered>,
     pub unkeyed: bool,
     pub tabled: Option<ItemKey>,
@@ -688,6 +690,7 @@ impl<'h> SuiteCache<'h> {
                 lands,
                 purity,
                 purity_detail,
+                needs_dso_native: record_uses_dso_bound_symbol(record),
                 entered: None,
                 unkeyed: false,
                 tabled: None,
@@ -847,6 +850,7 @@ impl<'h> SuiteCache<'h> {
                     unkeyed: s_unkeyed,
                     purity: s_purity,
                     purity_detail: s_purity_detail,
+                    needs_dso_native: datum_uses_dso_bound_symbol(s_datum),
                 },
             );
         }
@@ -896,6 +900,7 @@ impl<'h> SuiteCache<'h> {
                 lands,
                 purity,
                 purity_detail,
+                needs_dso_native: record_uses_dso_bound_symbol(record),
                 entered,
                 unkeyed,
                 tabled: Some(tabled),
@@ -949,6 +954,7 @@ impl<'h> SuiteCache<'h> {
                         unkeyed: false,
                         purity: v_purity,
                         purity_detail: v_purity_detail,
+                        needs_dso_native: datum_uses_dso_bound_symbol(vdatum),
                     },
                 );
                 Ok(())
@@ -1448,6 +1454,7 @@ impl<'h> SuiteCache<'h> {
         any_unkeyed: &mut bool,
         datums_purity: &mut Result<(), NotKept>,
         datums_purity_detail: &mut Option<&'s str>,
+        datums_needs_native: &mut bool,
     ) -> Result<Option<&'s CachedPub>, ParentError> using alloc: Alloc<'_> {
         let Some(entry) = self.pubs.get(&symbol.0) else {
             return Ok(None);
@@ -1464,6 +1471,7 @@ impl<'h> SuiteCache<'h> {
         *any_unkeyed = entry.unkeyed;
         *datums_purity = Ok(());
         *datums_purity_detail = None;
+        *datums_needs_native = false;
 
         out_declares.extend_from_slice(entry.declares.as_slice());
         out_named.extend_from_slice(entry.named.as_slice());
@@ -1490,6 +1498,9 @@ impl<'h> SuiteCache<'h> {
             };
             if datum.unkeyed {
                 *any_unkeyed = true;
+            }
+            if datum.needs_dso_native {
+                *datums_needs_native = true;
             }
             if datums_purity.is_ok() {
                 if let Err(why) = datum.purity {
@@ -1582,6 +1593,7 @@ impl<'h> SuiteCache<'h> {
             let mut any_unkeyed = false;
             let mut datums_purity = Ok(());
             let mut datums_purity_detail = None;
+            let mut datums_needs_native = false;
             let gathered = with alloc = scratch_alloc {
                 self.gather_for_child(
                     sym,
@@ -1595,11 +1607,15 @@ impl<'h> SuiteCache<'h> {
                     &mut any_unkeyed,
                     &mut datums_purity,
                     &mut datums_purity_detail,
+                    &mut datums_needs_native,
                 )
             };
             let Some(entry) = gathered? else {
                 continue;
             };
+            if entry.needs_dso_native || datums_needs_native {
+                needs.flush_pending_native(out)?;
+            }
             if needs.publish_precomputed(
                 sym,
                 entry.record,
@@ -2195,6 +2211,7 @@ impl Resolve for ChildResolver<'_, '_, '_, '_> {
         let mut any_unkeyed = false;
         let mut datums_purity = Ok(());
         let mut datums_purity_detail = None;
+        let mut datums_needs_native = false;
         let head = self.roots.head();
         let gathered = with alloc = self.alloc {
             cache.gather_for_child(
@@ -2209,6 +2226,7 @@ impl Resolve for ChildResolver<'_, '_, '_, '_> {
                 &mut any_unkeyed,
                 &mut datums_purity,
                 &mut datums_purity_detail,
+                &mut datums_needs_native,
             )
         };
         let Some(entry) = gathered? else {
@@ -2233,7 +2251,10 @@ impl Resolve for ChildResolver<'_, '_, '_, '_> {
         self.tally.unkeyed += counts.unkeyed;
         self.tally.found += rows.saturating_sub(counts.made + counts.unkeyed);
         let combined_purity = entry.purity.and(datums_purity);
-        if any_unkeyed || combined_purity.is_err() {
+        // Flush any lazy native library before the child receives a record or datum that names
+        // a DSO-bound symbol (`__dso_handle`, `pthread_atfork`, `atexit`, `at_quick_exit`), even
+        // when the record stays pure (NATIVE.md 3.7).
+        if any_unkeyed || combined_purity.is_err() || entry.needs_dso_native || datums_needs_native {
             *needs_native = true;
         }
         if self.keep.is_ok() {
@@ -2461,6 +2482,7 @@ mod preflight_tests {
                 unkeyed: false,
                 purity: Ok(()),
                 purity_detail: None,
+                needs_dso_native: false,
             },
         );
         datums.insert(
@@ -2474,6 +2496,7 @@ mod preflight_tests {
                 unkeyed: false,
                 purity: Ok(()),
                 purity_detail: None,
+                needs_dso_native: false,
             },
         );
 
@@ -2491,6 +2514,7 @@ mod preflight_tests {
             lands: false,
             purity: Ok(()),
             purity_detail: None,
+            needs_dso_native: false,
             entered: None,
             unkeyed: false,
             tabled: None,

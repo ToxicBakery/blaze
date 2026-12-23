@@ -2259,9 +2259,16 @@ impl Checked {
     /// `BORROWS_ARE_ERRORS`; from then its unread borrows are an error's place, and it is not
     /// run. The one maker of a workspace body's proof (states.md item 13).
     pub(crate) fn runs(self, body: ItemKey) -> Result<Runnable, NotRunnable> {
+        self.runs_with(body, false)
+    }
+
+    /// Runs `body` under the fail-closed gate, optionally allowing `Checked::Typed` (rule 20)
+    /// when the caller explicitly passes `--allow-unlowered-borrows`. Real errors (`Checked::Errors`)
+    /// and incomplete types (`Checked::Incomplete`) always remain hard refusals.
+    pub(crate) fn runs_with(self, body: ItemKey, allow_unlowered_borrows: bool) -> Result<Runnable, NotRunnable> {
         let basis = match self {
             Checked::Clean => Basis::Clean,
-            Checked::Typed { rule } if !crate::body_types::BORROWS_ARE_ERRORS => Basis::Typed { rule },
+            Checked::Typed { rule } if !crate::body_types::BORROWS_ARE_ERRORS || allow_unlowered_borrows => Basis::Typed { rule },
             Checked::Typed { .. } | Checked::Absent(_) | Checked::Errors { .. } | Checked::Incomplete { .. } => return Err(NotRunnable::Checked(self)),
         };
         Ok(Runnable { body: RunsFor::Fn(body), basis })
@@ -3578,6 +3585,8 @@ pub(crate) struct RunIds<'a> {
     /// Where the proofs are read from; `None` until [`RunIds::reading`] (then a proof is
     /// [`Unread::NoSource`], never a guess).
     from: Option<ReadsFrom<'a>>,
+    /// Explicit opt-in (`--allow-unlowered-borrows`) to run `Checked::Typed` (rule 20) bodies.
+    allow_unlowered_borrows: bool,
 }
 
 /// Zero-cost proof that a [`RunIds`] table has been attached to a [`ReadsFrom`] proof source and
@@ -3590,6 +3599,11 @@ impl<'a> ReadableRunIds<'a> {
     /// Unwraps the inner [`RunIds`] view.
     pub(crate) fn as_run_ids(self) -> RunIds<'a> {
         self.0
+    }
+
+    /// Sets explicit opt-in acceptance of `Checked::Typed` (rule 20) bodies on this view.
+    pub(crate) fn with_allow_unlowered_borrows(self, allow: bool) -> Self {
+        Self(self.0.with_allow_unlowered_borrows(allow))
     }
 }
 
@@ -4110,6 +4124,7 @@ impl<'a> RunIds<'a> {
             today: &[],
             slots: &EMPTY_SLOTS,
             from: None,
+            allow_unlowered_borrows: false,
         }
     }
 
@@ -4633,6 +4648,7 @@ impl<'a> RunIds<'a> {
                         today: facts.into_bump_slice(),
                         slots: ProofSlots::new(bump),
                         from: None,
+                        allow_unlowered_borrows: false,
                     });
                 }
             }
@@ -4769,7 +4785,19 @@ impl<'a> RunIds<'a> {
             today: facts.into_bump_slice(),
             slots: ProofSlots::new(bump),
             from: None,
+            allow_unlowered_borrows: false,
         })
+    }
+
+    /// Sets explicit opt-in acceptance of `Checked::Typed` (rule 20) bodies on this table.
+    pub(crate) fn with_allow_unlowered_borrows(mut self, allow: bool) -> Self {
+        self.allow_unlowered_borrows = allow;
+        self
+    }
+
+    /// Reports whether `--allow-unlowered-borrows` is active on this table.
+    pub(crate) fn allow_unlowered_borrows(&self) -> bool {
+        self.allow_unlowered_borrows
     }
 
     /// The table with its source of proofs: `from` is where each workspace body's [`Proof`] is
@@ -5011,6 +5039,7 @@ impl<'a> RunIds<'a> {
             today: parsed.today,
             slots: ProofSlots::new(bump),
             from: None,
+            allow_unlowered_borrows: false,
         })
     }
 
@@ -5061,6 +5090,7 @@ impl<'a> RunIds<'a> {
             today: parsed.today,
             slots: ProofSlots::new(bump),
             from: None,
+            allow_unlowered_borrows: false,
         })
     }
 
@@ -5295,6 +5325,7 @@ impl<'a> RunIds<'a> {
             today: parsed.today,
             slots: ProofSlots::new(bump),
             from: None,
+            allow_unlowered_borrows: false,
         }))
     }
 
@@ -5349,7 +5380,7 @@ impl<'a> RunIds<'a> {
             CrateGrain::Locked(_) => Ok(Runnable::locked(item)),
             CrateGrain::Workspace(_) => match self.body(item) {
                 Some(row) => {
-                    let ran = row.checked.runs(item)?;
+                    let ran = row.checked.runs_with(item, self.allow_unlowered_borrows)?;
                     self.proof_of(row.check).map_err(NotRunnable::Unread)?;
                     Ok(ran)
                 }

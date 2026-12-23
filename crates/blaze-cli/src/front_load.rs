@@ -2350,7 +2350,7 @@ pub(crate) trait StoreTexts<'n> {
     fn split(self) -> (&'n dyn SourceTexts<'n>, Option<&'n dyn DigestLookup>, Option<&'n Cx>);
 }
 
-impl<'a: 'n, 'n> StoreTexts<'n> for &'a (dyn SourceTexts<'n> + 'n) {
+impl<'a: 'n, 'o: 'n, 'n> StoreTexts<'n> for &'a (dyn SourceTexts<'n> + 'o) {
     fn split(self) -> (&'n dyn SourceTexts<'n>, Option<&'n dyn DigestLookup>, Option<&'n Cx>) {
         (self, None, None)
     }
@@ -2445,7 +2445,16 @@ impl<'n> StoreLoad<'n> {
         bump: Bump<'n>,
         alloc: Alloc<'n>,
     ) -> Self {
-        Self::from_crates(CratesFrom::Opened(crates), packages, texts, snapshot, expansion_keys, outlines, bump, alloc)
+        Self::from_crates_split(
+            CratesFrom::Opened(crates),
+            packages,
+            (texts, None, None),
+            snapshot,
+            expansion_keys,
+            outlines,
+            StretchBump::from_stretch(bump),
+            alloc,
+        )
     }
 
     /// [`StoreLoad::from_parts`] over either source of crates ([`CratesFrom`]).
@@ -2476,7 +2485,20 @@ impl<'n> StoreLoad<'n> {
         stretch: StretchBump<'n>,
         alloc: Alloc<'n>,
     ) -> Self {
-        let (texts, digests, cx) = texts.split();
+        Self::from_crates_split(crates, packages, texts.split(), snapshot, expansion_keys, outlines, stretch, alloc)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "loader inputs, each one handle")]
+    fn from_crates_split(
+        crates: CratesFrom<'n>,
+        packages: &'n [&'n str],
+        (texts, digests, cx): (&'n dyn SourceTexts<'n>, Option<&'n dyn DigestLookup>, Option<&'n Cx>),
+        snapshot: Option<&'n StoreSnapshot>,
+        expansion_keys: Option<&'n SharedSet<Key, blaze_own::SharedAlloc<'static>>>,
+        outlines: Option<&'n [crate::engine_tasks::Outlined<'n>]>,
+        stretch: StretchBump<'n>,
+        alloc: Alloc<'n>,
+    ) -> Self {
         let bump = stretch.retained_bump();
         let crates = match crates {
             CratesFrom::ByNeed { mut own, own_world_at, rest, records } => {

@@ -2072,6 +2072,7 @@ fn resolve_one_sysroot_crate<'tc>(
     tc_packs: &[PackView<'_>],
     all_sysroot: [Option<usize>; 5],
     at: usize,
+    built_into_sysroot: u8,
     done_exports: &[(CrateItemKey, Mapping)],
     shared_prepares: &SharedPrepares<bstd::mem::SharedBump>,
     per_crate_workers: core::num::NonZeroU32,
@@ -2158,7 +2159,7 @@ fn resolve_one_sysroot_crate<'tc>(
         failure: BlazeLock::new("native_sysroot.solve_failure", None),
     };
     let resolve_opts =
-        ResolveOpts { write_inner: false, parallel_bump, par_workers: effective_workers };
+        ResolveOpts { write_inner: false, parallel_bump, par_workers: effective_workers, built_into_sysroot };
 
     let mut tries = 0usize;
     let max_tries = tc_crates.len().saturating_add(1);
@@ -2342,6 +2343,15 @@ fn resolve_missing_sysroot_crates<'tc>(
     }
 
     let all_sysroot = [tc.core(), tc.alloc(), tc.std(), tc.proc_macro(), tc.bstd()];
+    let built_from_bits: std::vec::Vec<u8> = {
+        let bits = blaze_scope::graph::built_from_sysroot(
+            n,
+            all_sysroot,
+            |g| tc_crates.get(g).map_or(&[][..], |c| c.deps),
+            blaze_own::Alloc::global(),
+        );
+        bits.as_slice().to_vec()
+    };
     let mut dependents: std::vec::Vec<std::vec::Vec<usize>> = std::vec![std::vec::Vec::new(); n];
     let mut blocked: std::vec::Vec<u32> = std::vec![0; n];
     for (at, c) in tc_crates.iter().enumerate() {
@@ -2504,6 +2514,7 @@ fn resolve_missing_sysroot_crates<'tc>(
             // Coalesce with `Stage::Names` (or disk cache) via `HostSysrootBridge`'s per-crate
             // singleflight so `core` (and every other sysroot crate) is NEVER double-resolved
             // between `Stage::Names` and `resolve_or_load_host_sysroot` (Rule 18, Rule 30).
+            let built_into_sysroot = built_from_bits.get(at).copied().unwrap_or(0);
             let (outcome, lead) = match bridge_claim_or_wait(
                 worker_cx,
                 clock,
@@ -2519,6 +2530,7 @@ fn resolve_missing_sysroot_crates<'tc>(
                         &tc_packs,
                         all_sysroot,
                         at,
+                        built_into_sysroot,
                         &snapshot_exports,
                         &shared_prepares,
                         per_crate_workers,
@@ -2533,6 +2545,7 @@ fn resolve_missing_sysroot_crates<'tc>(
                         &tc_packs,
                         all_sysroot,
                         at,
+                        built_into_sysroot,
                         &snapshot_exports,
                         &shared_prepares,
                         per_crate_workers,
@@ -2547,6 +2560,7 @@ fn resolve_missing_sysroot_crates<'tc>(
                         &tc_packs,
                         all_sysroot,
                         at,
+                        built_into_sysroot,
                         &snapshot_exports,
                         &shared_prepares,
                         per_crate_workers,

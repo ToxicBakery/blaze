@@ -396,22 +396,25 @@ pub(crate) fn read_script_files(
     let cx = cx.span("macro files: read a member build script's files with their stamps");
     let mut bytes = Bytes::new_in(frame, "a member build script's file");
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut record_file = |rel: &str, rows: &mut Rows<'_>| -> Result<(), CliError> {
+    let mut record_entry = |rel: &str, in_checkout: bool, rows: &mut Rows<'_>| -> Result<(), CliError> {
         let norm = rel.trim_start_matches("./");
-        if norm.is_empty() || !seen.insert(String::from(norm)) {
+        if norm.is_empty() {
             return Ok(());
         }
-        let path = under(dir, norm);
+        let path = if in_checkout { String::from(norm) } else { under(dir, norm) };
+        if !seen.insert(path.clone()) {
+            return Ok(());
+        }
         if let Some((stamp, id)) = look(&cx, root, stamps, Plant::None, &path, None, &mut bytes)? {
             rows.push(LeafKind::MacroFile, 0, &path, stamp, id);
         }
         Ok(())
     };
-    record_file(script_root, rows)?;
+    record_entry(script_root, false, rows)?;
     if let Some(listed) = walked(&cx, root, dir, InPackage::Root, frame)? {
         for (name, is_dir) in listed.entries() {
             if !is_dir && edition::is_source_path(name) {
-                record_file(name, rows)?;
+                record_entry(name, false, rows)?;
             }
         }
     }
@@ -435,7 +438,7 @@ pub(crate) fn read_script_files(
                 if is_dir {
                     stack.push(child);
                 } else if edition::is_source_path(name) {
-                    record_file(&child, rows)?;
+                    record_entry(&child, false, rows)?;
                 }
             }
         }
@@ -443,12 +446,23 @@ pub(crate) fn read_script_files(
     // Walk transitive `mod` and `include*!` targets from `script_root` so edits to included
     // files invalidate the build-script stamp rows.
     let root_ro = root.read_only();
-    let mut transitive: std::vec::Vec<String, Global> = std::vec::Vec::new_in(Global);
+    let mut transitive: std::vec::Vec<ScriptInputRel, Global> = std::vec::Vec::new_in(Global);
     collect_transitive_script_inputs(&cx, &root_ro, dir, script_rel, frame, &mut transitive)?;
-    for rel in transitive {
-        record_file(&rel, rows)?;
+    for item in transitive {
+        match item {
+            ScriptInputRel::Package(rel) => record_entry(&rel, false, rows)?,
+            ScriptInputRel::Checkout(ws_rel) => record_entry(&ws_rel, true, rows)?,
+        }
     }
     Ok(())
+}
+
+/// Where a transitive build-script input lives relative to the checkout.
+enum ScriptInputRel {
+    /// Relative to the package directory `dir`.
+    Package(String),
+    /// Relative to the workspace checkout root (outside `dir`).
+    Checkout(String),
 }
 
 /// Normalize a package-relative path with lexical `.` and `..` resolution.
@@ -517,58 +531,113 @@ fn collect_transitive_script_inputs(
     dir: &str,
     script_rel: &str,
     scratch: &Frame,
-    out: &mut std::vec::Vec<String, Global>,
+    out: &mut std::vec::Vec<ScriptInputRel, Global>,
 ) -> Result<(), CliError> {
-    use blaze_proc_macro::script_unit::{ScriptInput, script_modules};
+    use blaze_proc_macro::script_unit::{ScriptInput, script_modules, script_modules_in_checkout};
 
     let Some(root_norm) = normalize_package_rel(std::path::Path::new(script_rel)) else {
         return Ok(());
     };
-    let mut scanned = std::collections::BTreeSet::<(String, bool)>::new();
-    let mut discovered = std::collections::BTreeSet::<String>::new();
-    let mut pending: std::vec::Vec<(String, bool), Global> = std::vec::Vec::new_in(Global);
-    pending.push((root_norm, true));
+    let pkg_rel = dir.trim_start_matches("./").trim_matches('/');
+    let use_checkout = !pkg_rel.starts_with('/') && !pkg_rel.split('/').any(|s| s == "..");
+    let mut scanned = std::collections::BTreeSet::<(String, bool, bool)>::new();
+    let mut discovered = std::collections::BTreeSet::<(bool, String)>::new();
+    let mut pending: std::vec::Vec<(String, bool, bool), Global> = std::vec::Vec::new_in(Global);
+    pending.push((root_norm, true, false));
     let mut bytes = Bytes::new_in(scratch, "script transitive module scan");
     let mut steps_left = 1_048_576usize;
-    while let Some((rel, explicit_path_anchor)) = pending.pop() {
-        if !scanned.insert((rel.clone(), explicit_path_anchor)) {
+    while let Some((rel, explicit_path_anchor, in_workspace)) = pending.pop() {
+        if !scanned.insert((rel.clone(), explicit_path_anchor, in_workspace)) {
             continue;
         }
-        let path = under_in(dir, &rel, scratch);
+        let path = if in_workspace {
+            blaze_own::String::from_str_in(&rel, scratch)
+        } else {
+            under_in(dir, &rel, scratch)
+        };
         if !try_read_digest_input(cx, root, path.as_str(), &mut bytes)? {
             continue;
         }
         let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
             continue;
         };
-        let mut next_items: std::vec::Vec<(String, Option<bool>), Global> = std::vec::Vec::new_in(Global);
-        let scan_res = script_modules(std::path::Path::new(&rel), explicit_path_anchor, text, |candidate, input| {
+        let mut next_items: std::vec::Vec<(String, Option<bool>, bool), Global> = std::vec::Vec::new_in(Global);
+        let mut on_candidate = |candidate: &std::path::Path, input: ScriptInput| -> std::io::Result<()> {
             steps_left = steps_left.checked_sub(1).ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "script file walk limit exceeded")
             })?;
-            if let Some(norm) = normalize_package_rel(candidate) {
+            let (cand_in_ws, cand_path): (bool, std::path::PathBuf) = if use_checkout {
+                match input {
+                    ScriptInput::IncludeSource | ScriptInput::IncludeData => {
+                        if pkg_rel.is_empty() {
+                            (false, candidate.to_path_buf())
+                        } else if let Ok(stripped) = candidate.strip_prefix(pkg_rel) {
+                            if stripped.as_os_str().is_empty() {
+                                (true, candidate.to_path_buf())
+                            } else {
+                                (false, stripped.to_path_buf())
+                            }
+                        } else {
+                            (true, candidate.to_path_buf())
+                        }
+                    }
+                    ScriptInput::Module { .. } => {
+                        if !in_workspace && !pkg_rel.is_empty() {
+                            if let Ok(stripped) = candidate.strip_prefix(pkg_rel) {
+                                (false, stripped.to_path_buf())
+                            } else {
+                                (true, candidate.to_path_buf())
+                            }
+                        } else {
+                            (in_workspace, candidate.to_path_buf())
+                        }
+                    }
+                }
+            } else {
+                (false, candidate.to_path_buf())
+            };
+            if let Some(norm) = normalize_package_rel(&cand_path) {
                 let anchor = match input {
                     ScriptInput::Module { explicit } => Some(explicit),
                     ScriptInput::IncludeSource => Some(true),
                     ScriptInput::IncludeData => None,
                 };
-                next_items.push((norm, anchor));
+                next_items.push((norm, anchor, cand_in_ws));
             }
             Ok(())
-        });
+        };
+        let scan_res = if use_checkout {
+            let file_in_checkout = if in_workspace || pkg_rel.is_empty() {
+                std::path::PathBuf::from(&rel)
+            } else {
+                std::path::Path::new(pkg_rel).join(&rel)
+            };
+            script_modules_in_checkout(&file_in_checkout, pkg_rel, explicit_path_anchor, text, &mut on_candidate)
+        } else {
+            script_modules(std::path::Path::new(&rel), explicit_path_anchor, text, &mut on_candidate)
+        };
         if scan_res.is_err() {
             continue;
         }
-        for (cand, anchor) in next_items {
-            let cand_path = under_in(dir, &cand, scratch);
+        for (cand, anchor, cand_in_ws) in next_items {
+            let cand_path = if cand_in_ws {
+                blaze_own::String::from_str_in(&cand, scratch)
+            } else {
+                under_in(dir, &cand, scratch)
+            };
             if !try_read_digest_input(cx, root, cand_path.as_str(), &mut bytes)? {
                 continue;
             }
-            if discovered.insert(cand.clone()) {
-                out.push(cand.clone());
+            if discovered.insert((cand_in_ws, cand.clone())) {
+                let entry = if cand_in_ws {
+                    ScriptInputRel::Checkout(cand.clone())
+                } else {
+                    ScriptInputRel::Package(cand.clone())
+                };
+                out.push(entry);
             }
             if let Some(next_anchor) = anchor {
-                pending.push((cand, next_anchor));
+                pending.push((cand, next_anchor, cand_in_ws));
             }
         }
     }
@@ -667,18 +736,28 @@ pub(crate) fn script_files_digest_in_dir<'f>(
             }
         }
     }
-    let mut transitive: std::vec::Vec<String, Global> = std::vec::Vec::new_in(Global);
+    let mut transitive: std::vec::Vec<ScriptInputRel, Global> = std::vec::Vec::new_in(Global);
     collect_transitive_script_inputs(cx, root, dir, script_rel, scratch, &mut transitive)?;
-    for rel in &transitive {
-        add_path(rel.as_str());
+    for item in &transitive {
+        match item {
+            ScriptInputRel::Package(rel) => add_path(rel.as_str()),
+            ScriptInputRel::Checkout(ws_rel) => {
+                let key = std::format!("../{ws_rel}");
+                add_path(key.as_str());
+            }
+        }
     }
     rel_paths.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     rel_paths.dedup_by(|a, b| a.as_str() == b.as_str());
     let mut hasher = blaze_proc_macro::module::FilesHasher::new();
     let mut bytes = Bytes::new_in(scratch, "script files digest read");
     for norm in rel_paths.iter() {
-        let path = under_in(dir, norm.as_str(), scratch);
-        digest_input(cx, root, path.as_str(), &mut bytes)?;
+        if let Some(ws_rel) = norm.as_str().strip_prefix("../") {
+            digest_input(cx, root, ws_rel, &mut bytes)?;
+        } else {
+            let path = under_in(dir, norm.as_str(), scratch);
+            digest_input(cx, root, path.as_str(), &mut bytes)?;
+        }
         hasher.update_file(norm.as_str(), bytes.as_slice());
     }
     let hex = hasher.finish_hex_in(scratch);
@@ -741,7 +820,7 @@ mod tests {
     use super::{
         CliError, ContentId, Frame, Global, GuardedVec, MacroFilesError, Path, Rows, String,
         digest_bytes, files_hex, member_hex, package_files_digest_in_dir, read_row,
-        script_files_digest_in_dir,
+        read_script_files, script_files_digest_in_dir,
     };
 
     /// The row's id is the very digest blaze-proc-macro writes: hex out of it and back gives the
@@ -970,5 +1049,90 @@ mod tests {
         let mut hex_buf = [0u8; 64];
         let want = blaze_hex::encode_into(&digest, &mut hex_buf).expect("hex");
         bstd::test::assert_eq!(got, want, "streaming read_row must produce the exact files_digest wire hash");
+    }
+
+    #[test]
+    fn script_files_digest_in_dir_matches_workspace_checkout_includes() {
+        let dir = std::env::temp_dir().join(std::format!(
+            "blaze-macro-files-ws-include-{}",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        let pkg = ws.join("crates/app");
+        assert!(std::fs::create_dir_all(&pkg).is_ok());
+        assert!(std::fs::write(ws.join("VERSION"), b"9.8.7\n").is_ok());
+        assert!(std::fs::write(pkg.join("Cargo.toml"), b"[package]\nname = \"app\"\nversion = \"0.1.0\"\n").is_ok());
+        assert!(std::fs::write(
+            pkg.join("build.rs"),
+            b"const V: &str = include_str!(\"../../VERSION\");\nfn main() { let _ = V; }\n",
+        ).is_ok());
+
+        let expected = match blaze_proc_macro::script_unit::script_files_digest_in_workspace(&ws, "crates/app", "build.rs") {
+            Ok(hex) => hex,
+            Err(err) => panic!("script_files_digest_in_workspace failed: {err}"),
+        };
+        let Ok(io) = bstd::io::Io::native(bstd::io::NativeWorld {
+            root: &dir,
+            threads: 1,
+            env: bstd::env::Vars::given(Default::default()),
+            args: bstd::args::ArgList::given(Default::default()),
+            host_name: Default::default(),
+            seed: Some(25),
+            above: 0,
+            limits: bstd::io::Limits::USUAL,
+        }) else {
+            panic!("native io");
+        };
+        let Ok(cx) = io.cx(bstd::test::BUDGET, 4 << 20) else { panic!("cx") };
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
+        let Ok(ws_path) = Path::new("ws") else { panic!("ws path") };
+        let Ok(root_rw) = fs.open_dir(&cx, &ws_path) else { panic!("open ws dir") };
+        let Ok(out_frame) = Frame::new(bstd::mem::Tag::Other) else { panic!("out_frame") };
+        let Ok(scratch) = Frame::new(bstd::mem::Tag::Other) else { panic!("scratch") };
+        let got = match script_files_digest_in_dir(&cx, &root_rw.read_only(), "crates/app", "build.rs", &out_frame, &scratch) {
+            Ok(hex) => hex,
+            Err(err) => panic!("script_files_digest_in_dir failed: {err}"),
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        bstd::test::assert_eq!(got, expected.as_str(), "workspace include digest must match script_unit byte-for-byte");
+    }
+
+    #[test]
+    fn read_script_files_records_workspace_checkout_includes() {
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(45, bstd::io::Limits::USUAL));
+        let Ok(cx) = io.cx(bstd::test::BUDGET, 4 << 20) else { panic!("cx") };
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
+        let Ok(ws_path) = Path::new("ws") else { panic!("ws") };
+        let Ok(root) = fs.open_dir(&cx, &ws_path) else { panic!("open ws") };
+        let entries: &[(&str, &[u8])] = &[
+            ("VERSION", b"1.2.3\n"),
+            ("crates/app/Cargo.toml", b"[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+            ("crates/app/build.rs", b"const V: &str = include_str!(\"../../VERSION\");\nfn main() { let _ = V; }\n"),
+        ];
+        for &(rel, body) in entries {
+            let Ok(p) = Path::new(rel) else { panic!("path {rel}") };
+            assert!(root.publish(&cx, &p, bstd::fs::Content::bytes(body), bstd::fs::Durable::No).is_ok());
+        }
+        let Ok(frame) = Frame::new(bstd::mem::Tag::Other) else { panic!("frame") };
+        let mut rows = Rows::new_in(&frame);
+        match read_script_files(&cx, &root, &crate::sweep::FromMeta { swept_at_ns: 0 }, "crates/app", "build.rs", &mut rows, &frame) {
+            Ok(()) => {}
+            Err(why) => panic!("read_script_files failed on parent include: {why}"),
+        }
+        let mut saw_version = false;
+        let mut saw_build = false;
+        for row in rows.of(super::LeafKind::MacroFile) {
+            let path = rows.path(row);
+            assert!(!path.contains(".."), "recorded stamp path must stay normalized: {path}");
+            if path == "VERSION" {
+                saw_version = true;
+            }
+            if path == "crates/app/build.rs" {
+                saw_build = true;
+            }
+        }
+        assert!(saw_version, "read_script_files must record workspace-root include VERSION");
+        assert!(saw_build, "read_script_files must record crates/app/build.rs");
     }
 }

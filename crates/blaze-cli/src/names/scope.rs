@@ -79,6 +79,8 @@ pub(crate) struct ScopeJob<'j> {
     /// O(1) and checks none again.
     pub(crate) deps: &'j [Verified<'j>],
     pub(crate) sysroot: Sysroot,
+    /// Outer sysroot roles (`[core, alloc, std, proc_macro, bstd]` bits) that this crate is built into.
+    pub(crate) built_into_sysroot: u8,
     pub(crate) packs: crate::job_texts::Packs<'j>,
     pub(crate) outlined: Option<&'j [crate::engine_tasks::Outlined<'j>]>,
     pub(crate) corrected: &'j [(u32, &'j str, &'j str)],
@@ -1069,7 +1071,7 @@ fn resolve_single_pass(
     };
     let parallel_bump = par_arena.as_ref().map(|child| Bump::of(child.bump()));
     let effective_workers = if parallel_bump.is_some() { par_workers } else { 1 };
-    let resolve_opts = ResolveOpts { write_inner: false, parallel_bump, par_workers: effective_workers };
+    let resolve_opts = ResolveOpts { write_inner: false, parallel_bump, par_workers: effective_workers, built_into_sysroot: job.built_into_sysroot };
     let erased = Erased::new(frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
@@ -1549,6 +1551,7 @@ mod tests {
                     },
                     deps: &[],
                     sysroot: super::Sysroot::default(),
+                    built_into_sysroot: 0,
                     packs: crate::job_texts::Packs::Open(&[]),
                     outlined: None,
                     corrected: &[],

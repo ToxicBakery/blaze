@@ -1765,13 +1765,13 @@ impl StoredPages for Stored<'_> {
             let Some(tasks) = self.task_table()? else {
                 return Ok(None);
             };
-            let Some(row) = page.row_with_tasks(name, tasks) else {
+            let Some((facts, reads, defines)) = page.row_header_with_tasks(name, Some(tasks))? else {
                 return Ok(None);
             };
             return Ok(Some(Header {
-                facts: row.facts,
-                reads: u32::try_from(row.reads_len()).unwrap_or(u32::MAX),
-                defines: u32::try_from(row.defines().len()).unwrap_or(u32::MAX),
+                facts,
+                reads,
+                defines,
                 record: page.record_with_tasks(name, tasks),
             }));
         }

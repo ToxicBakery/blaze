@@ -2927,15 +2927,19 @@ fn fetch_wave_from_lan_peer<'w>(
         });
         with alloc = alloc { tasks.push(task); }
     }
-    // At most four handles. Move them out in spawn order to preserve the first failure.
-    while !tasks.is_empty() {
-        let task = tasks.remove_shift(0);
+    // Reverse handles into a second buffer so pop joins them in spawn order with no shift.
+    let mut ordered = with alloc = alloc { blaze_own::cap::Vec::with_capacity(tasks.len()) };
+    while let Some(task) = tasks.pop() {
+        with alloc = alloc { ordered.push(task); }
+    }
+    with alloc = alloc { tasks.free(); }
+    while let Some(task) = ordered.pop() {
         match task.join(cx) {
             Ok(chunk) => took(chunk, &mut wave),
             Err(_) => wave.add(LanWave::failed(PeerStep::Worker, None, PeerWhy::WorkerFailed)),
         }
     }
-    with alloc = alloc { tasks.free(); }
+    with alloc = alloc { ordered.free(); }
     if scope.join(cx).is_err() {
         wave.add(LanWave::failed(PeerStep::Worker, None, PeerWhy::WorkerFailed));
     }

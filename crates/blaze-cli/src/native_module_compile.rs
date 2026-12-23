@@ -54,7 +54,7 @@ use blaze_own::{Alloc, Arc as OwnArc, Bump, Erased, SharedAlloc, Vec as OwnVec};
 use blaze_proc_macro::include_reads::{ReadSet, Scope as ReadScope};
 use blaze_proc_macro::module::{NATIVE_MODULE_FILE, sha256_hex};
 use blaze_proc_macro::script::ScriptRuntime;
-use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, mem_tree_with_submodules};
+use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, mem_tree_owned};
 use blaze_proc_macro::script_unit::{self, Setting};
 use blaze_proc_macro::spawn_route::SpawnSetting;
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
@@ -3520,7 +3520,7 @@ fn member_script_files_digest(
     let package = lock.packages.get(pkg_id.index()).ok_or_else(|| {
         SelfCompileError::Failed(std::format!("build script of {unit_name} has invalid lock package {pkg_id:?}"))
     })?;
-    let Some((_, dir, _)) = members.iter().find(|(id, _, _)| *id == pkg_id) else {
+    let Some((_, dir, kind)) = members.iter().find(|(id, _, _)| *id == pkg_id) else {
         if matches!(package.source, LockSource::Path) {
             return Err(SelfCompileError::Failed(std::format!("no checkout directory for build script of {unit_name}")));
         }
@@ -3529,7 +3529,11 @@ fn member_script_files_digest(
     if !matches!(package.source, LockSource::Path) {
         return Err(SelfCompileError::Failed(std::format!("fetched build script of {unit_name} also has a checkout directory")));
     }
-    script_unit::script_files_digest_with_reads(&checkout.path().join(dir), unit_root)
+    let result = match kind {
+        blaze_world::PathKind::Member => script_unit::script_files_digest_in_workspace_with_reads(checkout.path(), dir, unit_root),
+        blaze_world::PathKind::External => script_unit::script_files_digest_with_reads(&checkout.path().join(dir), unit_root),
+    };
+    result
         .map(Some)
         .map_err(|e| SelfCompileError::StoreError(std::format!("reading build script files of {unit_name}: {e}")))
 }
@@ -4296,7 +4300,7 @@ fn run_dep_build_script<'rows>(
 ) -> Result<(std::vec::Vec<u8>, Tree, ScriptRoot), SelfCompileError> {
     let NativeCompile { cx, store, graph, lock, checkout, members, producers, heap, .. } = *native;
     let host = crate::graph::TRIPLE;
-    let frame = Frame::with_reserve(128 << 20, Tag::Other)
+    let frame = Frame::new(Tag::Other)
         .map_err(|_| SelfCompileError::StoreError(std::string::String::from("failed to reserve dep build-script frame")))?;
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
@@ -4328,30 +4332,36 @@ fn run_dep_build_script<'rows>(
             ),
             LockSource::Registry { .. } | LockSource::Path => None,
         };
-        let mut decoded: OwnVec<(&str, FileBytes<'_, &Frame>), &Frame> =
-            OwnVec::with_capacity_in(view.len(), &frame);
-        let mut submodules: OwnVec<(&str, [u8; 20]), &Frame> = OwnVec::new_in(&frame);
+        let prefix = if dir.is_empty() {
+            std::string::String::new()
+        } else {
+            std::format!("{dir}/")
+        };
+        let mut files: std::vec::Vec<(std::string::String, std::vec::Vec<u8>)> = std::vec::Vec::new();
+        let mut submodules: std::vec::Vec<(std::string::String, [u8; 20])> = std::vec::Vec::new();
+        let mut entry_scratch = Frame::new(Tag::Other)
+            .map_err(|_| SelfCompileError::StoreError(std::string::String::from("failed to reserve dep build-script decode frame")))?;
         for entry in view.entries() {
+            let Some(rel) = entry.path.strip_prefix(prefix.as_str()) else {
+                continue;
+            };
             if entry.mode == blaze_fetch::Mode::Submodule {
                 if let Some(commit) = entry.submodule_commit() {
-                    submodules.push((entry.path, commit));
+                    submodules.push((std::string::String::from(rel), commit));
                 }
                 continue;
             }
-            let bytes = entry
-                .read_in(&frame)
-                .map_err(|e| SelfCompileError::StoreError(std::format!("decode {} in {}: {}", entry.path, unit.name.as_str(), blaze_text::Shown(&e))))?;
-            decoded.push((entry.path, bytes));
+            let owned = entry_scratch
+                .scope(|scratch| entry.read_in(scratch).map(|bytes| bytes.as_slice().to_vec()))
+                .map_err(|e| SelfCompileError::StoreError(std::format!(
+                    "decode {} in {}: {}",
+                    entry.path,
+                    unit.name.as_str(),
+                    blaze_text::Shown(&e),
+                )))?;
+            files.push((std::string::String::from(rel), owned));
         }
-        (
-            mem_tree_with_submodules(
-                decoded.iter().map(|(p, b)| (*p, b.as_slice())),
-                submodules.iter().copied(),
-                dir.as_str(),
-                git,
-            ),
-            ScriptRoot::package(),
-        )
+        (mem_tree_owned(files, submodules, git), ScriptRoot::package())
     };
 
     let shared = dep_probes.shared.ok_or_else(|| SelfCompileError::HostToolUnavailable(

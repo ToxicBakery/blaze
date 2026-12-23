@@ -437,6 +437,11 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the built program", .. },
+    FlagSpec {
+        long: "allow-unlowered-borrows",
+        help: "Allow workspace bodies whose types checked cleanly when borrow lowering refused a form (rule 20)",
+        ..
+    },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
     FlagSpec { long: "offline", help: "Run without accessing the network", .. },
     FlagSpec {
@@ -767,6 +772,11 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
     },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the run program", .. },
     FlagSpec {
+        long: "allow-unlowered-borrows",
+        help: "Allow workspace bodies whose types checked cleanly when borrow lowering refused a form (rule 20)",
+        ..
+    },
+    FlagSpec {
         long: "from-source",
         help: "Skip prebuilt artifact probes and compile cleanly from source via Blaze JIT",
         ..
@@ -1007,6 +1017,11 @@ const TEST_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec { long: "fail-fast", help: "Stop starting new tests after the first failure", .. },
     FlagSpec { long: "no-fail-fast", help: "Run all selected tests regardless of failures (default)", .. },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in tests", .. },
+    FlagSpec {
+        long: "allow-unlowered-borrows",
+        help: "Allow workspace bodies whose types checked cleanly when borrow lowering refused a form (rule 20)",
+        ..
+    },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
     FlagSpec { long: "offline", help: "Run without accessing the network", .. },
     FlagSpec {

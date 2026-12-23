@@ -3454,7 +3454,19 @@ impl Job<'_, '_> {
         } else {
             blaze_scope::surface::BlockScopes::Modules
         };
-        let job = ScopeJob { workers: self.workers, kept: self.kept, at: self.at, member: krate.member, input: CrateInput { deps: &own_deps, ..input }, deps: &exports, sysroot, packs: self.packs.into(), outlined: Some(outlined), corrected: self.corrected, env, procs: self.procs, oracle: self.oracle, clock: self.clock, board: Some(self.board), block_scopes };
+        let built_into_sysroot = if matches!(krate.origin, blaze_world::Origin::Toolchain(_)) {
+            let all_idx = all.map(|id| id.map(CrateId::index));
+            let built_from = blaze_scope::graph::built_from_sysroot(
+                self.crates.len(),
+                all_idx,
+                |g| self.crates.get(g).map_or(&[][..], |c| c.input.deps),
+                local,
+            );
+            built_from.get(self.at).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let job = ScopeJob { workers: self.workers, kept: self.kept, at: self.at, member: krate.member, input: CrateInput { deps: &own_deps, ..input }, deps: &exports, sysroot, built_into_sysroot, packs: self.packs.into(), outlined: Some(outlined), corrected: self.corrected, env, procs: self.procs, oracle: self.oracle, clock: self.clock, board: Some(self.board), block_scopes };
         let (resolution, scope_bytes) = match probe.resolved {
             Some(resolved) => (
                 Resolution::Made { resolved: blaze_own::Box::into_inner(resolved), ok: true, unresolved: 0, oracle: None, d189: None },

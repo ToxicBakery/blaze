@@ -518,6 +518,8 @@ enum Ignore {
     ShardRefusal,
     /// The outline record carries a static refusal naming the failed worker operation.
     OutlineRefusal,
+    /// A worker snapshot read failed; the coordinator repeats the read before it drops the snapshot.
+    LintPriorSnapshotRetry,
 }
 
 impl bstd::error::Why for Ignore {
@@ -535,6 +537,7 @@ impl bstd::error::Why for Ignore {
             Ignore::UnreachedOutline => "unreached-outline: last request's module or placement is absent from today's walk",
             Ignore::ShardRefusal => "shard-refusal: the caller receives a refusal naming the failed shard operation",
             Ignore::OutlineRefusal => "outline-refusal: the outline reports a worker failure as a static refusal",
+            Ignore::LintPriorSnapshotRetry => "lint-prior-snapshot-retry: the coordinator repeats the failed snapshot read before snapshot drop and returns the error",
         }
     }
 }
@@ -13092,10 +13095,11 @@ fn lint_priors(
 
     enum PriorOut {
         Frame(blaze_mem::MemError),
-        Decoded(Name, Result<crate::engine_lints::Prior, &'static str>),
+        Decoded(Name, crate::engine_lints::Prior),
+        Malformed(Name, &'static str),
         NeedStore(Name, blaze_drive::Key),
         OutlineBack(crate::engine_store::OutlineBack),
-        Snapshot(blaze_cas::plain::SnapshotError),
+        Snapshot(Name, blaze_drive::Key),
     }
 
     // Record failures must stay in their slots until earlier store misses are resolved.
@@ -13144,10 +13148,16 @@ fn lint_priors(
                     return Err(PriorError::Duplicate);
                 }
                 *slot = Some(match snap_ref.get(key) {
-                    Err(error) => PriorOut::Snapshot(error),
+                    Err(error) => {
+                        bstd::error::ignored(error, Ignore::LintPriorSnapshotRetry);
+                        PriorOut::Snapshot(name, key)
+                    }
                     Ok(None) => PriorOut::NeedStore(name, key),
                     Ok(Some(bytes)) => match crate::engine_store::outline_from(name, key, bytes, &scratch) {
-                        Ok(record) => PriorOut::Decoded(name, crate::engine_lints::Prior::of(&record)),
+                        Ok(record) => match crate::engine_lints::Prior::of(&record) {
+                            Ok(prior) => PriorOut::Decoded(name, prior),
+                            Err(why) => PriorOut::Malformed(name, why),
+                        },
                         Err(why) => PriorOut::OutlineBack(why),
                     },
                 });
@@ -13156,6 +13166,30 @@ fn lint_priors(
             Ok(())
         },
     );
+    let mut snapshot_stop: Option<(usize, CliError)> = None;
+    for (index, slot) in slots.as_mut_slice().iter_mut().enumerate() {
+        let Some(PriorOut::Snapshot(name, key)) = slot.as_ref() else { continue };
+        let (name, key) = (*name, *key);
+        match snap.get(key) {
+            Err(error) => {
+                if snapshot_stop.is_none() {
+                    snapshot_stop = Some((index, crate::store::PlaceError::Snapshot(error).into()));
+                } else {
+                    bstd::error::ignored(error, Ignore::AfterFailure);
+                }
+            }
+            Ok(None) => *slot = Some(PriorOut::NeedStore(name, key)),
+            Ok(Some(bytes)) => {
+                *slot = Some(match crate::engine_store::outline_from(name, key, bytes, span.frame()) {
+                    Ok(record) => match crate::engine_lints::Prior::of(&record) {
+                        Ok(prior) => PriorOut::Decoded(name, prior),
+                        Err(why) => PriorOut::Malformed(name, why),
+                    },
+                    Err(why) => PriorOut::OutlineBack(why),
+                });
+            }
+        }
+    }
     drop(snap);
     // Drain every slot even on pool failure, but stop applying priors at the first error.
     let mut stopped = match pool_res {
@@ -13164,7 +13198,7 @@ fn lint_priors(
         Err(PriorError::Duplicate) => Some(CliError::Text { what: "two lint prior results for one slot" }),
     };
     let mut frame_err = None;
-    for item in slots.into_iter() {
+    for (index, item) in slots.into_iter().enumerate() {
         let Some(item) = item else {
             if stopped.is_none() && frame_err.is_none() {
                 keep_first(&mut stopped, CliError::Text { what: "a lint prior worker omitted a result (engine_check.rs)" });
@@ -13181,7 +13215,12 @@ fn lint_priors(
             }
             PriorOut::Decoded(name, prior) => {
                 if stopped.is_none() {
-                    lints.remember_prior(name, prior);
+                    lints.remember_prior(name, Ok(prior));
+                }
+            }
+            PriorOut::Malformed(name, why) => {
+                if stopped.is_none() {
+                    lints.remember_prior(name, Err(why));
                 }
             }
             PriorOut::NeedStore(name, key) => {
@@ -13190,8 +13229,23 @@ fn lint_priors(
                 }
             }
             PriorOut::OutlineBack(why) => keep_first(&mut stopped, EngineCheckError::OutlineBack(why).into()),
-            PriorOut::Snapshot(error) => keep_first(&mut stopped, crate::store::PlaceError::Snapshot(error).into()),
+            PriorOut::Snapshot(_, _) => {
+                snapshot_stop = match snapshot_stop {
+                    Some((err_index, error)) => {
+                        if err_index == index {
+                            keep_first(&mut stopped, error);
+                            None
+                        } else {
+                            Some((err_index, error))
+                        }
+                    }
+                    None => None,
+                };
+            }
         }
+    }
+    if let Some((_, error)) = snapshot_stop {
+        keep_first(&mut stopped, error);
     }
     // Reservation failures rank behind per-record failures.
     if let Some(error) = frame_err {

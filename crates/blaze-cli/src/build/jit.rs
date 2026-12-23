@@ -1440,6 +1440,7 @@ pub(super) fn build_jit_program<'f>(
     bundle_scope: Option<super::BundleScope>,
     fast_dev: bool,
     failure_policy: crate::code_pool::FailurePolicy,
+    allow_unlowered_borrows: bool,
     pgo_profile: Option<&str>,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
@@ -1673,6 +1674,7 @@ pub(super) fn build_jit_program<'f>(
         let mut walk_ids: Option<crate::run_ids::ReadableRunIds<'_>> = None;
         let (ids_ns, ids_line, matched_ids_table) = if need_walk_ids {
             let (ids, _, matched) = body_ids_with_root(cx, &mut standing, list, &asked, ids_snap.as_deref(), bump)?;
+            let ids = ids.with_allow_unlowered_borrows(allow_unlowered_borrows);
             let ids_ns = phases.since(began_ids);
             let ids_line = ids.line(&asked, ids_ns);
             walk_ids = Some(ids);
@@ -1738,7 +1740,9 @@ pub(super) fn build_jit_program<'f>(
             let ids_ns = phases.since(began_ids);
             if let Some((ref ids, _)) = matched_ids {
                 let from = crate::run_ids::ReadsFrom::new(standing.rows(), &asked, crate::run_ids::Most::USUAL);
-                let readable = ids.reading::<crate::run_ids::Production>(from)
+                let readable = ids
+                    .with_allow_unlowered_borrows(allow_unlowered_borrows)
+                    .reading::<crate::run_ids::Production>(from)
                     .map_err(|why| refused_ids(crate::run_ids::RunIdsError::Unread(why)))?;
                 let inputs = RunProcs {
                     cx,

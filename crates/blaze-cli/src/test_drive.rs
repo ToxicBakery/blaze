@@ -1691,6 +1691,18 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
     }
 }
 
+async fn run_child<'b, R: RunOne>(
+    runs: &'b R,
+    row: u32,
+    budget: Nanos,
+    signals: &'b Signals,
+    heap: Alloc<'static>,
+) -> Result<(RunOutcome, Output<'static>), OneError> {
+    let mut output = Output::new(heap);
+    let how = runs.run(row, budget, &mut output, signals).await?;
+    Ok((how, output))
+}
+
 impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
     fn start(&mut self, suite: SuiteId, width: u32) -> Result<Start, RunError> {
         self.suite = suite;
@@ -1705,11 +1717,10 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
         }
         let (runs, signals, heap) = (self.runs, self.signals, self.heap);
         let began = (self.now)();
-        let child = std::boxed::Box::pin_in(async move {
-            let mut output = Output::new(heap);
-            let how = runs.run(row, budget, &mut output, signals).await?;
-            Ok((how, output))
-        }, *self.running.allocator());
+        let child = std::boxed::Box::pin_in(
+            run_child(runs, row, budget, signals, heap),
+            *self.running.allocator(),
+        );
         self.running.push(Running {
             row,
             test,

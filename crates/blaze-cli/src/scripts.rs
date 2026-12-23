@@ -2692,7 +2692,23 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     let placement = cx.span("script: digest inputs and place native module");
     let checkout_digest;
     let files_digest = match (&job.files, shared.checkout) {
-        (Files::Member { dir } | Files::External { dir }, crate::engine_script_reads::Served::Root(checkout)) => {
+        (Files::Member { dir }, crate::engine_script_reads::Served::Root(checkout)) => {
+            match script_unit::script_files_digest_in_workspace(checkout.path(), dir, unit.root.as_str()) {
+                Ok(digest) => {
+                    checkout_digest = digest;
+                    checkout_digest.as_str()
+                }
+                Err(error) => {
+                    let pkg_dir = if dir.is_empty() { checkout.path().to_path_buf() } else { checkout.path().join(dir) };
+                    return failed(
+                        "cannot digest build script inputs",
+                        format_args!("the build script of {package} at {}: {error}", pkg_dir.display()),
+                        true,
+                    );
+                }
+            }
+        }
+        (Files::External { dir }, crate::engine_script_reads::Served::Root(checkout)) => {
             let pkg_dir = if dir.is_empty() { checkout.path().to_path_buf() } else { checkout.path().join(dir) };
             match script_unit::script_files_digest(&pkg_dir, unit.root.as_str()) {
                 Ok(digest) => {

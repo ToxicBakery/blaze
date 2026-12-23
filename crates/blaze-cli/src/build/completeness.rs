@@ -20,6 +20,7 @@ use super::error::{ErrorText, Ignore};
 #[derive(Default)]
 pub(super) struct JitAuditReport {
     runnable: usize,
+    allow_unlowered_borrows: bool,
 }
 
 impl JitAuditReport {
@@ -30,7 +31,7 @@ impl JitAuditReport {
         proof: impl FnOnce() -> Result<Runnable, NotRunnable>,
     ) -> Result<(), NotRunnable> {
         // Even a coarse dependency proof cannot substitute for a workspace row.
-        checked?.runs(item)?;
+        checked?.runs_with(item, self.allow_unlowered_borrows)?;
         proof()?;
         self.runnable += 1;
         Ok(())
@@ -46,7 +47,7 @@ pub(super) fn audit_jit_runnability(
     ids: ReadableRunIds<'_>,
     alloc: blaze_own::Alloc<'static>,
 ) -> Result<JitAuditReport, CliError> {
-    let mut report = JitAuditReport::default();
+    let mut report = JitAuditReport { runnable: 0, allow_unlowered_borrows: ids.allow_unlowered_borrows() };
     let program = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
     let frame = names.frame;
     let records = names.records;

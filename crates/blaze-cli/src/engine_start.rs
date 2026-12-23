@@ -744,9 +744,9 @@ pub(crate) fn command(
             let select = run_package::Select { member: standing.member, ..launch.select };
             let started = match command {
                 Command::Run => match standing.picked {
-                    Some(picked) => run_program(cx, standing, &picked, &launch, phases, watch, status_out),
+                    Some(picked) => run_program(cx, standing, &picked, &launch, phases, watch, status_out, flags.allow_unlowered_borrows),
                     None => run_package::pick(cx, root, select, frame)
-                        .and_then(|picked| run_program(cx, standing, &picked, &launch, phases, watch, status_out)),
+                        .and_then(|picked| run_program(cx, standing, &picked, &launch, phases, watch, status_out, flags.allow_unlowered_borrows)),
                 },
                 Command::Test => {
                     let resolved_pkgs = match standing.test_packages {
@@ -763,7 +763,7 @@ pub(crate) fn command(
                             if doc_only {
                                 Ok(if standing.errors == 0 { Status::OK } else { Status::FAILED })
                             } else {
-                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose, test_failure_policy, test_selection)
+                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose, test_failure_policy, flags.allow_unlowered_borrows, test_selection)
                             }
                         }
                         Err(e) => Err(e),
@@ -2525,6 +2525,7 @@ pub(crate) fn start_facts<'f>(
 /// `blaze run` over the check's answer: the program's crates from the answer's rows, its native
 /// image by key, its body ids, then the program under the lazy parent (program.rs `run`), which
 /// builds what it calls and refuses a called body whose check does not run (D151).
+#[expect(clippy::too_many_arguments, reason = "the run edge: each argument one specific capability or opt-in flag")]
 pub(crate) fn run_program(
     cx: &Cx,
     standing: Standing<'_, '_>,
@@ -2533,8 +2534,9 @@ pub(crate) fn run_program(
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
     status_out: &crate::run_line::RunStatusOut<'_, '_>,
+    allow_unlowered_borrows: bool,
 ) -> Result<Status, CliError> {
-    run_program_with(cx, standing, picked, launch, crate::own_process::OwnOverrides::default(), phases, watch, Some(status_out))
+    run_program_with(cx, standing, picked, launch, crate::own_process::OwnOverrides::default(), phases, watch, Some(status_out), allow_unlowered_borrows)
 }
 
 /// Executes a JIT-on-call binary built by default `blaze build` (`blaze jit-exec`): shares the
@@ -2547,7 +2549,7 @@ pub(crate) fn run_jit_built(
     overrides: crate::own_process::OwnOverrides<'_>,
     phases: &mut Phases,
 ) -> Result<Status, CliError> {
-    run_program_with(cx, standing, picked, launch, overrides, phases, &blaze_screen::Unwatched, None)
+    run_program_with(cx, standing, picked, launch, overrides, phases, &blaze_screen::Unwatched, None, false)
 }
 
 /// Only an absent home profile contributes no digest to the launch identity.
@@ -2687,6 +2689,7 @@ fn run_program_with(
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
     status_out: Option<&crate::run_line::RunStatusOut<'_, '_>>,
+    allow_unlowered_borrows: bool,
 ) -> Result<Status, CliError> {
     let mut overrides = crate::own_process::OwnOverrides {
         // jit-exec must re-enter its own embedded executable.
@@ -2864,6 +2867,7 @@ fn run_program_with(
             watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
             let began = phases.now();
             let (ids, _, table) = body_ids_with_root(cx, &mut standing, list, &asked, ids_snap.as_deref(), bump)?;
+            let ids = ids.with_allow_unlowered_borrows(allow_unlowered_borrows);
             today.tables[0] = table;
             let ids_ns = phases.since(began);
             phases.mark_cx(cx, "body_ids", frame);
@@ -2922,7 +2926,8 @@ fn run_program_with(
             return Ok(ready);
         }
         if let Some(table_bytes) = lazy_bytes_opt.take() {
-            let ready = mount_lazy_run_ids(table_bytes, lazy_build, lazy_snapshot, lazy_rows, &asked, bump, frame)?;
+            let ready = mount_lazy_run_ids(table_bytes, lazy_build, lazy_snapshot, lazy_rows, &asked, bump, frame)?
+                .with_allow_unlowered_borrows(allow_unlowered_borrows);
             made = Some(ready);
             return Ok(ready);
         }
@@ -3313,9 +3318,24 @@ pub(crate) fn run_tests(
     watch: &dyn blaze_screen::Watch,
     verbose: bool,
     failure_policy: crate::code_pool::FailurePolicy,
+    allow_unlowered_borrows: bool,
     test_selection: Option<crate::test_args::TestSelectionMode>,
 ) -> Result<Status, CliError> {
-    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose, failure_policy, test_selection)?;
+    let status = run_tests_status_with(
+        cx,
+        standing,
+        packages,
+        bin,
+        launch,
+        clock,
+        rng,
+        phases,
+        watch,
+        verbose,
+        failure_policy,
+        allow_unlowered_borrows,
+        test_selection,
+    )?;
     Ok(if status.passed() { Status::OK } else { Status::FAILED })
 }
 
@@ -3353,6 +3373,38 @@ fn prefetch_test_startup(
 #[expect(clippy::too_many_arguments, reason = "the test runner's edge: each argument one specific capability or record")]
 pub(crate) fn run_tests_status(
     cx: &Cx,
+    standing: Standing<'_, '_>,
+    packages: &[&str],
+    bin: Option<&str>,
+    launch: &program::Launch<'_>,
+    clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
+    phases: &mut Phases,
+    watch: &dyn blaze_screen::Watch,
+    verbose: bool,
+    failure_policy: crate::code_pool::FailurePolicy,
+    test_selection: Option<crate::test_args::TestSelectionMode>,
+) -> Result<crate::test_loop::Status, CliError> {
+    run_tests_status_with(
+        cx,
+        standing,
+        packages,
+        bin,
+        launch,
+        clock,
+        rng,
+        phases,
+        watch,
+        verbose,
+        failure_policy,
+        false,
+        test_selection,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "the test runner's edge: each argument one specific capability or record")]
+fn run_tests_status_with(
+    cx: &Cx,
     mut standing: Standing<'_, '_>,
     packages: &[&str],
     bin: Option<&str>,
@@ -3363,6 +3415,7 @@ pub(crate) fn run_tests_status(
     watch: &dyn blaze_screen::Watch,
     verbose: bool,
     failure_policy: crate::code_pool::FailurePolicy,
+    allow_unlowered_borrows: bool,
     test_selection: Option<crate::test_args::TestSelectionMode>,
 ) -> Result<crate::test_loop::Status, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
@@ -3529,6 +3582,7 @@ pub(crate) fn run_tests_status(
         let ids_bump = ids_erased.bump();
         let began = phases.now();
         let (ids, decoded_curr_root, _) = body_ids_with_root(cx, &mut standing, list, &asked, ids_snap.as_deref(), ids_bump)?;
+        let ids = ids.with_allow_unlowered_borrows(allow_unlowered_borrows);
         let ids_ns = phases.since(began);
         phases.mark_cx(cx, "body_ids", frame);
         let panic = blaze_ladder::panic_strategy::of_profile(blaze_world::panic::TEST_PROFILE);

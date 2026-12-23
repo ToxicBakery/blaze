@@ -322,10 +322,35 @@ impl Tasks<'_, '_> {
         }
         defines.push((HEADS, heads_hasher.finish()));
         if defines.len() > 1 {
-            defines.sort_unstable_by_key(|(cell, _)| *cell);
-        }
-        if defines.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
-            return failed(task, alloc);
+            defines.sort_unstable_by_key(|&(cell, digest)| (cell, digest));
+            // Fold duplicate item cells (e.g. `#[cfg]` alternatives on one outline chain)
+            // into one deterministic digest instead of empty definitions.
+            let mut out = 0usize;
+            let mut at = 0usize;
+            while at < defines.len() {
+                let Some(&(cell, first)) = defines.get(at) else { break };
+                let mut end = at + 1;
+                while defines.get(end).is_some_and(|&(next, _)| next == cell) {
+                    end += 1;
+                }
+                let digest = if end == at + 1 {
+                    first
+                } else {
+                    let mut h = blaze_ids::Hasher::new("blaze-cli outline duplicate cell alternatives 1");
+                    for idx in at..end {
+                        if let Some(&(_, one)) = defines.get(idx) {
+                            h.id(&one);
+                        }
+                    }
+                    h.finish()
+                };
+                if let Some(slot) = defines.get_mut(out) {
+                    *slot = (cell, digest);
+                }
+                out += 1;
+                at = end;
+            }
+            defines.truncate(out);
         }
         let Ok(findings) = u32::try_from(record.findings.len()) else { return failed(task, alloc) };
         Done {

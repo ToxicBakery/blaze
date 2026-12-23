@@ -1713,6 +1713,49 @@ pub(crate) fn check_record_purity(bytes: &[u8]) -> Result<(), NotKept> {
     check_record_purity_detail(bytes).map_err(|(why, _)| why)
 }
 
+/// Returns true when a `CodeRecord` names a DSO-bound C symbol (`__dso_handle`,
+/// `pthread_atfork`, `atexit`, or `at_quick_exit`).
+/// The parent must flush any lazy native library before it sends the record.
+/// Fails closed on malformed records.
+pub(crate) fn record_uses_dso_bound_symbol(bytes: &[u8]) -> bool {
+    let Ok(view) = read_record(bytes) else {
+        return true;
+    };
+    for i in 0..view.targets() {
+        let target = view.target(i);
+        match target.space {
+            Space::Outside | Space::WeakOutside => {
+                if view.name(target.symbol).is_some_and(blaze_launch_rt::run_mode::is_dso_bound_symbol) {
+                    return true;
+                }
+            }
+            Space::Func | Space::Static | Space::Vtable | Space::Tls => {}
+        }
+    }
+    false
+}
+
+/// Returns true when a static, thread-local, or vtable [`DatumView`] names a DSO-bound C symbol.
+/// The parent must flush any lazy native library before it sends the datum.
+/// Fails closed on malformed datums.
+pub(crate) fn datum_uses_dso_bound_symbol(bytes: &[u8]) -> bool {
+    let Ok(view) = DatumView::read(bytes) else {
+        return true;
+    };
+    for i in 0..view.targets() {
+        let target = view.target(i);
+        match target.space {
+            Space::Outside | Space::WeakOutside => {
+                if view.name(target.symbol).is_some_and(blaze_launch_rt::run_mode::is_dso_bound_symbol) {
+                    return true;
+                }
+            }
+            Space::Func | Space::Static | Space::Vtable | Space::Tls => {}
+        }
+    }
+    false
+}
+
 /// Checks whether a static, thread-local, or vtable [`DatumView`] references only provably pure
 /// external C symbols (no function pointers to foreign C code or addresses of foreign C globals),
 /// returning the exact [`PurityDetail`] on rejection.
@@ -6164,5 +6207,61 @@ mod tests {
         assert_ne!(digest_env_var(&secret_a, Some("token-xyz")), digest_env_var(&secret_b, Some("token-xyz")));
         assert_ne!(digest_env_var(&secret_a, Some("token-xyz")), digest_env_var(&secret_a, Some("token-abc")));
         assert_ne!(digest_env_var(&secret_a, None), digest_env_var(&secret_a, Some("")));
+    }
+
+    #[test]
+    fn dso_bound_symbol_triggers_lazy_native_while_staying_pure() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let pure_code = 0xD65F_03C0u32.to_le_bytes();
+        let build_record = |name: &str, weak: bool| with alloc = alloc {
+            let mut rec = blaze_tier::record::Emitted::new_in(alloc);
+            rec.code.extend_from_slice(&pure_code);
+            if weak {
+                let _ = rec.weak_outside(name);
+            } else {
+                let _ = rec.outside(name);
+            }
+            let sealed = match blaze_tier::record::seal(rec) {
+                Ok(sealed) => sealed,
+                Err(why) => panic!("seal synthetic record failed: {why:?}"),
+            };
+            blaze_tier::record::encoded(&sealed, alloc)
+        };
+        let build_datum = |name: &str, weak: bool| with alloc = alloc {
+            let mut d = blaze_code::datum::Datum::new_in(blaze_code::datum::Place::ReadOnly, 8, alloc);
+            d.bytes.extend_from_slice(&[0u8; 8]);
+            let target = if weak { d.weak_outside(name) } else { d.outside(name) };
+            d.words.push(blaze_code::record::Word { at: 0, target, addend: 0 });
+            let sealed = match d.seal() {
+                Ok(sealed) => sealed,
+                Err(why) => panic!("seal synthetic datum failed: {why:?}"),
+            };
+            let mut out = Scratch::new();
+            sealed.encode(&mut (&mut *out, alloc));
+            out
+        };
+
+        let dso_rec = build_record("__dso_handle", false);
+        assert!(check_record_purity_detail(dso_rec.as_slice()).is_ok());
+        assert!(record_uses_dso_bound_symbol(dso_rec.as_slice()));
+
+        let dso_weak_rec = build_record("__dso_handle", true);
+        assert!(check_record_purity_detail(dso_weak_rec.as_slice()).is_ok());
+        assert!(record_uses_dso_bound_symbol(dso_weak_rec.as_slice()));
+
+        let memcpy_rec = build_record("memcpy", false);
+        assert!(check_record_purity_detail(memcpy_rec.as_slice()).is_ok());
+        assert!(!record_uses_dso_bound_symbol(memcpy_rec.as_slice()));
+
+        let dso_datum = build_datum("__dso_handle", false);
+        assert!(check_datum_purity_detail(dso_datum.as_slice()).is_ok());
+        assert!(datum_uses_dso_bound_symbol(dso_datum.as_slice()));
+
+        let memcpy_datum = build_datum("memcpy", false);
+        assert!(check_datum_purity_detail(memcpy_datum.as_slice()).is_ok());
+        assert!(!datum_uses_dso_bound_symbol(memcpy_datum.as_slice()));
+
+        assert!(record_uses_dso_bound_symbol(b"malformed"));
+        assert!(datum_uses_dso_bound_symbol(b"malformed"));
     }
 }

@@ -452,6 +452,7 @@ fn build_target(
                         flags.bundle,
                         flags.fast_dev,
                         failure_policy,
+                        flags.allow_unlowered_borrows,
                         flags.pgo_profile,
                         phases,
                         watch,
@@ -495,7 +496,7 @@ fn build_target(
                     };
                     let Some(mut summary) = export_program(
                         cx, standing, &picked, fs, output_flag, target, flags.opt_all, flags.fast_dev,
-                        failure_policy, incremental_layout, link_mode, lto_mode, flags.pgo_profile,
+                        failure_policy, flags.allow_unlowered_borrows, incremental_layout, link_mode, lto_mode, flags.pgo_profile,
                         started_ns, phases, bg, capture,
                     )? else {
                         write_start_profile(cx, root, phases, frame)?;
@@ -845,6 +846,7 @@ fn export_program<'f>(
     opt_all: bool,
     fast_dev: bool,
     failure_policy: crate::code_pool::FailurePolicy,
+    allow_unlowered_borrows: bool,
     incremental_layout: blaze_export::IncrementalLayoutConfig,
     link_mode: blaze_api::LinkMode,
     lto_mode: blaze_api::LtoMode,
@@ -864,6 +866,7 @@ fn export_program<'f>(
         opt_all,
         fast_dev,
         failure_policy,
+        allow_unlowered_borrows,
         lto_mode,
         pgo_profile,
         started_at,
@@ -952,6 +955,7 @@ pub(crate) fn emit_overlay_for_workspace(
                 flags.opt_all,
                 flags.fast_dev,
                 flags.failure_policy.unwrap_or(crate::code_pool::FailurePolicy::KeepGoing),
+                flags.allow_unlowered_borrows,
                 flags.lto_mode.unwrap_or(blaze_api::LtoMode::Thin),
                 flags.pgo_profile,
                 started_ns,
@@ -996,6 +1000,7 @@ fn export_program_core<'f>(
     opt_all: bool,
     fast_dev: bool,
     failure_policy: crate::code_pool::FailurePolicy,
+    allow_unlowered_borrows: bool,
     lto_mode: blaze_api::LtoMode,
     pgo_profile: Option<&str>,
     started_at: bstd::clock::Instant,
@@ -1104,7 +1109,8 @@ fn export_program_core<'f>(
     let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
     let ids_snap = standing.store.snapshot()?;
     let began_ids = phases.now();
-    let ids = body_ids(cx, &mut standing, list, &asked, ids_snap.as_deref(), bump)?;
+    let ids = body_ids(cx, &mut standing, list, &asked, ids_snap.as_deref(), bump)?
+        .with_allow_unlowered_borrows(allow_unlowered_borrows);
     let ids_ns = phases.since(began_ids);
     let ids_line = ids.line(&asked, ids_ns);
     phases.mark_cx(cx, "export_body_ids", frame);

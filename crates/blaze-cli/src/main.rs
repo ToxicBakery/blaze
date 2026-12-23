@@ -688,6 +688,9 @@ pub(crate) struct Flags<'a> {
     pub(crate) lto_mode: Option<blaze_api::LtoMode>,
     /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
     pub(crate) allow_unsafe: bool,
+    /// `--allow-unlowered-borrows`: explicit opt-in to run type-clean bodies whose borrow lowering
+    /// refused an unsupported form (rule 20). Real borrow errors (rule 19) remain hard errors.
+    pub(crate) allow_unlowered_borrows: bool,
     /// `--from-source` / `--require-attested`: prebuilt policy for remote `blaze run` (`prebuilt_run.rs`).
     pub(crate) prebuilt_policy: blaze_fetch::attested::PrebuiltPolicy,
     /// `--pgo-profile <path.blzpgo>`: external portable `.blzpgo` profile to lattice-merge (`pgo_store.rs`).
@@ -789,6 +792,7 @@ impl<'a> Flags<'a> {
             link_mode: None,
             lto_mode: None,
             allow_unsafe: false,
+            allow_unlowered_borrows: false,
             prebuilt_policy: blaze_fetch::attested::PrebuiltPolicy::PreferPrebuilt,
             pgo_profile: None,
             emit_stream_bundle: None,
@@ -863,6 +867,7 @@ impl<'a> Flags<'a> {
             || self.compile_all
             || self.bundle.is_some()
             || self.failure_policy.is_some()
+            || self.allow_unlowered_borrows
             || self.live
             || self.no_reflect_patches
             || !self.program.is_empty();
@@ -970,6 +975,9 @@ impl<'a> Flags<'a> {
         }
         if self.opt_all {
             out.push_str(" --opt-all");
+        }
+        if self.allow_unlowered_borrows {
+            out.push_str(" --allow-unlowered-borrows");
         }
         if self.live {
             out.push_str(" --live");
@@ -1292,6 +1300,9 @@ fn parse_command_words<'a>(
     }
     if parsed.flag("allow-unsafe") {
         flags.allow_unsafe = true;
+    }
+    if parsed.flag("allow-unlowered-borrows") {
+        flags.allow_unlowered_borrows = true;
     }
     let reflect_requires_source = flags.subcommand == "run" && flags.no_reflect_patches;
     let require_attested = parsed.flag("require-attested");
