@@ -45,6 +45,37 @@ use crate::{Package, Scratch, Text, scratch, scratch_capacity};
 /// every byte hashed once).
 pub type Open<'b> = for<'k> fn(&SourceId<'k>, &'b [u8]) -> Result<PackView<'b>, PackRefused>;
 
+struct Opener<'b>(Open<'b>);
+
+impl<'b> Opener<'b> {
+    fn open(&self, source: &SourceId<'_>, bytes: &'b [u8]) -> Result<PackView<'b>, PackRefused> {
+        (self.0)(source, bytes)
+    }
+}
+
+/// Iterator over non-empty git package directories located in [`StoreSources`].
+pub struct LocatedGitDirs<'s, 'a> {
+    dirs: &'s [Option<Text<'a>>],
+    next: usize,
+}
+
+impl<'s> Iterator for LocatedGitDirs<'s, '_> {
+    type Item = (LockId, &'s str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(slot) = self.dirs.get(self.next) {
+            let index = self.next;
+            self.next = self.next.saturating_add(1);
+            if let Some(dir) = slot.as_deref().filter(|d| !d.is_empty()) {
+                if let Ok(id) = u32::try_from(index) {
+                    return Some((LockId(id), dir));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// The store, as the caller holds it: the record of `source` (found at `source.key()`), mapped
 /// for `'b`, or `None` when the store holds none.
 pub trait Records<'b> {
@@ -111,7 +142,7 @@ pub struct StoreSources<'l, 'b, 'a, R: Records<'b>> {
     /// Per locked package.
     place: Scratch<'a, Where>,
     records: R,
-    open: Open<'b>,
+    open: Opener<'b>,
     /// Per plan unit, its record once opened.
     views: Scratch<'a, Option<PackView<'b>>>,
     /// Per locked package, its located directory in its pack (`""` for a crate; subdirectory for
@@ -268,7 +299,7 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
         for &(commit, _) in git.iter() {
             commits.push(Commit::new(commit, alloc));
         }
-        Ok(StoreSources { lock, plan, place, records, open, views, dirs, commits, alloc, _bytes: core::marker::PhantomData })
+        Ok(StoreSources { lock, plan, place, records, open: Opener(open), views, dirs, commits, alloc, _bytes: core::marker::PhantomData })
     }
 
     /// The store, as handed in.
@@ -287,11 +318,9 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
 
     /// Every non-empty located package directory discovered so far (git workspace subdirectories),
     /// as `(LockId, &str)`.
-    pub fn located_git_dirs(&self) -> impl Iterator<Item = (LockId, &str)> {
+    pub fn located_git_dirs(&self) -> LocatedGitDirs<'_, 'a> {
         // Construction checked the package count before allocating dirs.
-        self.dirs.iter().zip(0..u32::MAX).filter_map(|(dir, i)| {
-            dir.as_deref().filter(|d| !d.is_empty()).map(|d| (LockId(i), d))
-        })
+        LocatedGitDirs { dirs: self.dirs.as_slice(), next: 0 }
     }
 
     /// The facts of locked package `id`, from its record.
@@ -332,7 +361,8 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
             }
             return Err(SourceError::NoManifest { package: own(p.name.as_str(), *alloc), version: version_text(p, *alloc) });
         }
-        locate_inner(opened, plan, dirs.as_mut_slice(), commits, *alloc, id).map(|(view, _, dir)| (view, dir))
+        let (view, _, dir) = locate_inner(opened, plan, dirs.as_mut_slice(), commits, *alloc, id)?;
+        Ok((view, dir))
     }
 }
 
@@ -343,7 +373,7 @@ fn open_view_inner<'l, 'b, 'a, R: Records<'b>>(
     plan: &plan::Plan<'l, 'a>,
     place: &[Where],
     records: &mut R,
-    open: &Open<'b>,
+    open: &Opener<'b>,
     views: &mut [Option<PackView<'b>>],
     alloc: Alloc<'a>,
     id: LockId,
@@ -379,7 +409,7 @@ fn open_view_inner<'l, 'b, 'a, R: Records<'b>>(
                     key: source.key().0,
                 });
             };
-            let view = (open)(&source, bytes).map_err(|why| SourceError::Refused { package: own(p.name.as_str(), alloc), version, why })?;
+            let view = open.open(&source, bytes).map_err(|why| SourceError::Refused { package: own(p.name.as_str(), alloc), version, why })?;
             if let Some(slot) = views.get_mut(at) {
                 *slot = Some(view);
             }

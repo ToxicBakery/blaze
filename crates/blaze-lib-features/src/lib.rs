@@ -158,7 +158,9 @@ impl<'t, 'a> LibFeatures<'t, 'a> {
 }
 
 /// The containing directory, preserving an absolute root.
-#[blaze::pure]
+#[blaze::pure(
+    trusted = "split_at_checked only reborrows a validated UTF-8 prefix of path without external state"
+)]
 fn parent(path: &str) -> &str {
     let mut bytes = path.as_bytes();
     while let Some((&byte, prefix)) = bytes.split_last() {

@@ -249,6 +249,9 @@ pub struct ResolveOpts<'a> {
     pub parallel_bump: Option<Bump<'a>>,
     /// Number of parallel workers available to `Par::map` (`<= 1`: serial).
     pub par_workers: usize,
+    /// Outer sysroot roles (`[core, alloc, std, proc_macro, bstd]` bits) that the resolved crate
+    /// is built into when those sysroot crates are absent from its per-crate `Sysroot`.
+    pub built_into_sysroot: u8,
 }
 
 impl<'a> ResolveOpts<'a> {
@@ -259,7 +262,7 @@ impl<'a> ResolveOpts<'a> {
 
 impl<'a> Default for ResolveOpts<'a> {
     fn default() -> ResolveOpts<'a> {
-        ResolveOpts { write_inner: true, parallel_bump: None, par_workers: 1 }
+        ResolveOpts { write_inner: true, parallel_bump: None, par_workers: 1, built_into_sysroot: 0 }
     }
 }
 
@@ -9890,7 +9893,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
                 let par = ThreadPar::new(workers);
                 let names = resolve_one_with(
                     &graph, &input, CrateId(0), 0, &built, &sources, &par, prepares, &kept,
-                    ResolveOpts { write_inner: false, parallel_bump: (workers > 1).then_some(parallel_bump), par_workers: workers },
+                    ResolveOpts { write_inner: false, parallel_bump: (workers > 1).then_some(parallel_bump), par_workers: workers, ..ResolveOpts::default() },
                     bump,
                 ).expect("resolve");
                 if workers > 1 {
@@ -10073,7 +10076,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
                     let driver = ThreadPar { scopes, reverse: true, ..ThreadPar::new(4) };
                     let result = resolve_crate_verified_with(
                         &input, &[], Sysroot::default(), &sources, 0, &driver, prepares,
-                        ResolveOpts { write_inner: true, parallel_bump: None, par_workers: 4 }, bump,
+                        ResolveOpts { write_inner: true, parallel_bump: None, par_workers: 4, ..ResolveOpts::default() }, bump,
                     );
                     assert_eq!(driver.map_calls.load(Ordering::Relaxed), 0, "map without a parallel arena");
                     result
@@ -10097,7 +10100,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
                     let par = ThreadPar { scopes, reverse, ..ThreadPar::new(4) };
                     let got = resolve_crate_verified_with(
                         &input, &[], Sysroot::default(), &sources, 0, &par, Prepares::new_in(parallel_bump),
-                        ResolveOpts { write_inner, parallel_bump: Some(parallel_bump), par_workers: 4 }, local,
+                        ResolveOpts { write_inner, parallel_bump: Some(parallel_bump), par_workers: 4, ..ResolveOpts::default() }, local,
                     ).expect("parallel resolve");
                     // A second expansion wave must never mask a missing parallel phase.
                     for stage in [Stage::Lower, Stage::Decls, Stage::Expand, Stage::Write] {
@@ -10179,7 +10182,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
             0,
             &Serial,
             Prepares::new_in(serial_bump),
-            ResolveOpts { write_inner: false, parallel_bump: None, par_workers: 1 },
+            ResolveOpts { write_inner: false, parallel_bump: None, par_workers: 1, ..ResolveOpts::default() },
             serial_bump,
         )
         .expect("serial resolve");
@@ -10203,7 +10206,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
                     0,
                     &par,
                     Prepares::new_in(Bump::of(&*prepares_box.0)),
-                    ResolveOpts { write_inner: false, parallel_bump: Some(Bump::of(&*arena_box.0)), par_workers: 4 },
+                    ResolveOpts { write_inner: false, parallel_bump: Some(Bump::of(&*arena_box.0)), par_workers: 4, ..ResolveOpts::default() },
                     par_local,
                 )
                 .expect("parallel resolve");
@@ -10295,7 +10298,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
             1,
             &Serial,
             Prepares::new_in(serial_bump),
-            ResolveOpts { write_inner: false, parallel_bump: None, par_workers: 1 },
+            ResolveOpts { write_inner: false, parallel_bump: None, par_workers: 1, ..ResolveOpts::default() },
             serial_bump,
         )
         .expect("serial resolve");
@@ -10316,7 +10319,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
             1,
             &par,
             Prepares::new_in(par_bump),
-            ResolveOpts { write_inner: false, parallel_bump: Some(par_bump), par_workers: 4 },
+            ResolveOpts { write_inner: false, parallel_bump: Some(par_bump), par_workers: 4, ..ResolveOpts::default() },
             par_local,
         )
         .expect("parallel resolve with implicit extern crate std");

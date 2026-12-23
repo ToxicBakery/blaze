@@ -427,29 +427,31 @@ pub fn lines(output: &[u8], limits: OutputLimits) -> Result<Lines<'_>, OutputErr
     if output.len() > limits.output {
         return Err(OutputError::TooLarge { len: output.len(), limit: limits.output });
     }
-    let split: fn(&u8) -> bool = newline;
-    for (at, line) in output.split(split).enumerate() {
+    for (at, line) in output.split(|&byte| byte == b'\n').enumerate() {
         if line.len() > limits.line {
             return Err(OutputError::LineTooLong { line: at + 1, len: line.len(), limit: limits.line });
         }
     }
-    Ok(Lines { rest: output.split(split).enumerate() })
-}
-
-fn newline(byte: &u8) -> bool {
-    *byte == b'\n'
+    Ok(Lines { rest: Some(output), line_no: 0 })
 }
 
 /// What [`lines`] gives.
 pub struct Lines<'a> {
-    rest: core::iter::Enumerate<core::slice::Split<'a, u8, fn(&u8) -> bool>>,
+    rest: Option<&'a [u8]>,
+    line_no: usize,
 }
 
 impl<'a> Iterator for Lines<'a> {
     type Item = (usize, Line<'a>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (at, line) = self.rest.next()?;
-        Some((at + 1, parse(line)))
+        let rem = self.rest.take()?;
+        let (line, next) = match rem.iter().position(|&byte| byte == b'\n') {
+            Some(at) => (rem.get(..at).unwrap_or(rem), rem.get(at.saturating_add(1)..)),
+            None => (rem, None),
+        };
+        self.rest = next;
+        self.line_no = self.line_no.saturating_add(1);
+        Some((self.line_no, parse(line)))
     }
 }

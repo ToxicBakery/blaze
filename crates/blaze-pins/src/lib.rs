@@ -435,16 +435,67 @@ const fn version_parts(path: &str, version: &'static str) -> Result<(&'static st
     Ok((release, short, commit_date))
 }
 
+/// Matches `keyword` at the start of `rest` when followed by space, line feed, or end of input.
+const fn starts_keyword(mut rest: &[u8], mut keyword: &[u8]) -> bool {
+    while let [want, ref kw_tail @ ..] = *keyword {
+        let [got, ref rest_tail @ ..] = *rest else {
+            return false;
+        };
+        if got != want {
+            return false;
+        }
+        keyword = kw_tail;
+        rest = rest_tail;
+    }
+    match *rest {
+        [] => true,
+        [b' ', ..] => true,
+        [b'\n', ..] => true,
+        _ => false,
+    }
+}
+
 /// How many archive rows `text` (`pins/rust.txt`'s form) has.
 pub const fn count_archives(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let (mut start, mut count) = (0, 0);
-    while start < bytes.len() {
-        let end = line_end(bytes, start);
-        if end > start && at(bytes, start) != b'#' && is_archive_line(bytes, start, end) {
+    let mut rest = text.as_bytes();
+    let mut count = 0usize;
+    while let [first, ref after_first @ ..] = *rest {
+        if first == b'\n' {
+            rest = after_first;
+            continue;
+        }
+        if first == b'#' {
+            rest = after_first;
+            while let [byte, ref tail @ ..] = *rest {
+                rest = tail;
+                if byte == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        while let [b' ', ref tail @ ..] = *rest {
+            rest = tail;
+        }
+        if let [b'\n', ref tail @ ..] = *rest {
+            rest = tail;
+            continue;
+        }
+        let [_, ..] = *rest else { break };
+        let is_header = starts_keyword(rest, b"release")
+            || starts_keyword(rest, b"rustc")
+            || starts_keyword(rest, b"cargo")
+            || starts_keyword(rest, b"commit")
+            || starts_keyword(rest, b"manifest");
+        if !is_header {
             count += 1;
         }
-        start = end + 1;
+        while let [byte, ref tail @ ..] = *rest {
+            rest = tail;
+            if byte == b'\n' {
+                break;
+            }
+        }
     }
     count
 }

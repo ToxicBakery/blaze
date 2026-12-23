@@ -339,24 +339,25 @@ fn link_line<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) -> Result<Link
     let mut line = LinkLine { inputs: Covariant::new(Vec::new(), alloc), libraries: Covariant::new(Vec::new(), alloc) };
     // The C library, which every program's image loads: asked by the program's crate.
     let program = inputs.crates.first().map_or("", |krate| krate.package);
-    add_library(&mut line, platform, program, Library { kind: LibraryKind::Dylib, name: "c" })?;
+    add_library(&mut line, platform, program, Library { kind: LibraryKind::Dylib, name: "c" }, false)?;
     for (at, krate) in inputs.crates.iter().enumerate() {
         let package = krate.package;
         let mut dirs = guard(Vec::new(), alloc);
+        let mut has_clang_shelf = false;
         let script = krate.outputs.as_ref().map(|(id, outputs)| (*id, outputs));
         if let Some((id, outputs)) = script {
             if let Some(first) = outputs.c_requests().next() {
                 return Err(NativeError::DeferredC { package, requests: outputs.c_requests().count(), first });
             }
-            with alloc = alloc {
-                search_dirs(package, outputs, &mut dirs.0)?;
-            }
+            has_clang_shelf = with alloc = alloc {
+                search_dirs(package, outputs, &mut dirs.0)?
+            };
             if at == 0 {
                 link_args(package, outputs)?;
             }
             for text in outputs.link_libs() {
                 let request = parse_link_lib(package, text)?;
-                take(&mut line, platform, package, Some((id, outputs)), &dirs.0, text, request)?;
+                take(&mut line, platform, package, Some((id, outputs)), &dirs.0, has_clang_shelf, text, request)?;
             }
         }
         for decl in krate.links.decls.iter() {
@@ -367,7 +368,7 @@ fn link_line<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) -> Result<Link
                 verbatim: decl.modifiers.verbatim,
                 name: decl.name,
             };
-            take(&mut line, platform, package, script, &dirs.0, decl.name, request)?;
+            take(&mut line, platform, package, script, &dirs.0, has_clang_shelf, decl.name, request)?;
         }
     }
     Ok(line)
@@ -421,9 +422,11 @@ fn parse_link_lib<'a>(package: &'a str, line: &'a str) -> Result<Request<'a>, Na
 
 /// The crate's archive search directories, relative to its OUT_DIR, in print order.
 /// Accept normalized paths under OUT_DIR or the pinned `/toolchain/clang` root.
-fn search_dirs<'a>(package: &'a str, outputs: &OutputsRef<'a>, dirs: &mut Vec<&'a str>) -> Result<(), NativeError<'a>>
+/// Return `true` when the crate searches `/toolchain/clang`.
+fn search_dirs<'a>(package: &'a str, outputs: &OutputsRef<'a>, dirs: &mut Vec<&'a str>) -> Result<bool, NativeError<'a>>
 using alloc: Alloc<'_> {
     let out_dir = outputs.out_dir();
+    let mut has_clang_shelf = false;
     for (kind, path) in outputs.link_search() {
         let outside = NativeError::SearchOutsideOutDir { package, path };
         if path.split('/').any(|part| part == "..") || path.contains('\\') {
@@ -432,6 +435,7 @@ using alloc: Alloc<'_> {
         if path == "/toolchain/clang" || path.starts_with("/toolchain/clang/") {
             // The script sandbox rewrites the pinned clang shelf to `/toolchain/clang`.
             // Keep this virtual root outside OUT_DIR archive lookup.
+            has_clang_shelf = true;
             continue;
         }
         let relative = if path == out_dir {
@@ -448,7 +452,7 @@ using alloc: Alloc<'_> {
             SearchKind::Dependency | SearchKind::Crate | SearchKind::Framework => {}
         }
     }
-    Ok(())
+    Ok(has_clang_shelf)
 }
 
 /// The program's own crate's link arguments for a binary: `-pthread`, `-Wl,-dead_strip_dylibs`,
@@ -498,6 +502,7 @@ fn take<'a>(
     package: &'a str,
     script: Option<(ContentId, &OutputsRef<'a>)>,
     dirs: &[&'a str],
+    has_clang_shelf: bool,
     written: &'a str,
     request: Request<'a>,
 ) -> Result<(), NativeError<'a>> {
@@ -509,12 +514,12 @@ fn take<'a>(
         None => None,
     };
     match (request.kind, found) {
-        (LinkKind::Framework, _) => add_library(line, platform, package, Library { kind: LibraryKind::Framework, name: request.name }),
+        (LinkKind::Framework, _) => add_library(line, platform, package, Library { kind: LibraryKind::Framework, name: request.name }, has_clang_shelf),
         (LinkKind::Static, None) => Err(NativeError::StaticNotFound { package, name: request.name }),
         (LinkKind::Static | LinkKind::Dylib, Some((id, (file, bytes)))) => {
             add_input(line, LineInput { outputs: id, from: Origin { package, file }, bytes, whole: request.whole })
         }
-        (LinkKind::Dylib, None) => add_library(line, platform, package, Library { kind: LibraryKind::Dylib, name: request.name }),
+        (LinkKind::Dylib, None) => add_library(line, platform, package, Library { kind: LibraryKind::Dylib, name: request.name }, has_clang_shelf),
     }
 }
 
@@ -534,11 +539,22 @@ fn add_input<'a>(line: &mut LinkLine<'a>, input: LineInput<'a>) -> Result<(), Na
 /// A library `package` asks for, once per name and kind (the first asker kept); refused when
 /// it can have no install name on the platform. Two names of one install name (`c` and `m` on
 /// macOS) are one library once resolved ([`bind`]).
-fn add_library<'a>(line: &mut LinkLine<'a>, platform: Platform, package: &'a str, library: Library<'a>) -> Result<(), NativeError<'a>> {
+fn add_library<'a>(
+    line: &mut LinkLine<'a>,
+    platform: Platform,
+    package: &'a str,
+    library: Library<'a>,
+    has_clang_shelf: bool,
+) -> Result<(), NativeError<'a>> {
     if line.libraries.iter().any(|asked| asked.source.library() == library) {
         return Ok(());
     }
-    let source = libraries::source(platform, library).map_err(|why| NativeError::Library { package, why })?;
+    let source = if has_clang_shelf {
+        libraries::shelf_source(platform, library)
+    } else {
+        libraries::source(platform, library)
+    }
+    .map_err(|why| NativeError::Library { package, why })?;
     let alloc = line.libraries.get().1;
     with alloc = alloc { line.libraries.try_push(Asked { source, package }).map_err(|_| NativeError::Alloc) }
 }
@@ -957,6 +973,49 @@ mod tests {
         let installs = linked(&[("c", LIBSYSTEM)], alloc);
         let got = native_key(&NativeInputs { platform: Platform::MacosArm64, producer, crates: &crates, installs: &installs }, alloc).err();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn linux_clang_shelf_resolves_libclang_so_and_rejects_without_shelf() {
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "the test's frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let producers = Producers::for_tests(b"natives");
+        let producer = producers.get::<Native>();
+        let links = links("", bump);
+        let with_shelf = record(
+            "cargo:rustc-link-search=native=/toolchain/clang/lib\ncargo:rustc-link-lib=dylib=clang\n",
+            &[],
+            alloc,
+        );
+        let without_shelf = record("cargo:rustc-link-lib=dylib=clang\n", &[], alloc);
+        let out_with = OutputsRef::open(&with_shelf).unwrap_or_else(|e| panic!("{e:?}"));
+        let out_without = OutputsRef::open(&without_shelf).unwrap_or_else(|e| panic!("{e:?}"));
+        let crates_with = [CrateNative { package: "clang_sys@1.8.1", outputs: Some((ContentId([4; 32]), out_with)), links: &links }];
+        let crates_without = [CrateNative { package: "clang_sys@1.8.1", outputs: Some((ContentId([5; 32]), out_without)), links: &links }];
+
+        let asked = super::libraries(
+            &NativeInputs { platform: Platform::LinuxX86_64, producer: &producer, crates: &crates_with, installs: &[] },
+            alloc,
+        )
+        .unwrap_or_else(|e| panic!("clang shelf library must resolve: {e:?}"));
+        assert!(
+            asked.iter().any(|one| matches!(one.source, Source::Linked(lib) if lib.install() == "libclang.so")),
+            "Linux clang shelf must resolve -lclang to libclang.so"
+        );
+        let err = super::libraries(
+            &NativeInputs { platform: Platform::LinuxX86_64, producer: &producer, crates: &crates_without, installs: &[] },
+            alloc,
+        )
+        .err();
+        assert!(matches!(
+            err,
+            Some(NativeError::Library {
+                package: "clang_sys@1.8.1",
+                why: LibraryError::Unknown { platform: Platform::LinuxX86_64, kind: LibraryKind::Dylib, name: "clang" },
+            })
+        ));
     }
 
     /// Two semver-distinct copies of a crate (e.g. `secp256k1-sys` 0.10 and 0.14) share the same

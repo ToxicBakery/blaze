@@ -2500,6 +2500,18 @@ pub fn mem_tree<'f>(files: impl IntoIterator<Item = (&'f str, &'f [u8])>, dir: &
     mem_tree_with_submodules(files, core::iter::empty(), dir, git)
 }
 
+/// Build [`Tree::Mem`] directly from owned package-relative files and submodules without an
+/// extra copy.
+pub fn mem_tree_owned(
+    mut files: Vec<(String, Vec<u8>)>,
+    mut submodules: Vec<(String, [u8; 20])>,
+    git: Option<git::Oid>,
+) -> Tree {
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    submodules.sort_by(|a, b| a.0.cmp(&b.0));
+    Tree::Mem { files: Arc::new(files), submodules: Arc::from(submodules), git }
+}
+
 /// [`mem_tree`], also carrying unpopulated git submodules (`(path, commit_oid)`) inside `dir`
 /// so sibling submodules outside `dir` are ignored while accesses to package-local submodules
 /// fail closed.

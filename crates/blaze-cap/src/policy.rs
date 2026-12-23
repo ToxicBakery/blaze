@@ -1512,11 +1512,20 @@ impl<'id> CapabilityPolicy<'id> {
     /// Builds a standalone policy. Rule-based domains require explicit allowlists.
     pub const fn for_caps(caps: CapSet) -> Self {
         Self {
+            allow_all: false,
+            enforce_builtin_denies: true,
             allow_stdio: caps.contains(CapSet::STDIO),
             allow_monotonic_clock: caps.contains(CapSet::CLOCK),
             allow_deterministic_rng: caps.contains(CapSet::RNG),
+            fs_allow: PolicyRules::new(),
+            fs_deny: PolicyRules::new(),
+            net_allow: PolicyRules::new(),
+            net_deny: PolicyRules::new(),
+            env_allow: PolicyRules::new(),
+            env_deny: PolicyRules::new(),
+            proc_allow: PolicyRules::new(),
+            proc_deny: PolicyRules::new(),
             limits: Self::limits_for_caps(caps),
-            ..Self::pure_dependency()
         }
     }
 
@@ -1524,11 +1533,20 @@ impl<'id> CapabilityPolicy<'id> {
     /// RNG only; zero FS, zero Net, zero Env, zero Proc; built-in denials active.
     pub const fn remote_run_default() -> Self {
         Self {
+            allow_all: false,
+            enforce_builtin_denies: true,
             allow_stdio: true,
             allow_monotonic_clock: true,
             allow_deterministic_rng: true,
+            fs_allow: PolicyRules::new(),
+            fs_deny: PolicyRules::new(),
+            net_allow: PolicyRules::new(),
+            net_deny: PolicyRules::new(),
+            env_allow: PolicyRules::new(),
+            env_deny: PolicyRules::new(),
+            proc_allow: PolicyRules::new(),
+            proc_deny: PolicyRules::new(),
             limits: ResourceLimits::remote_run_default(),
-            ..Self::pure_dependency()
         }
     }
 
@@ -1558,8 +1576,18 @@ impl<'id> CapabilityPolicy<'id> {
         Self {
             allow_all: true,
             enforce_builtin_denies: false,
+            allow_stdio: true,
+            allow_monotonic_clock: true,
+            allow_deterministic_rng: true,
+            fs_allow: PolicyRules::new(),
+            fs_deny: PolicyRules::new(),
+            net_allow: PolicyRules::new(),
+            net_deny: PolicyRules::new(),
+            env_allow: PolicyRules::new(),
+            env_deny: PolicyRules::new(),
+            proc_allow: PolicyRules::new(),
+            proc_deny: PolicyRules::new(),
             limits: ResourceLimits::unlimited(),
-            ..Self::remote_run_default()
         }
     }
 
@@ -1603,8 +1631,15 @@ impl<'id> CapabilityPolicy<'id> {
             allow_stdio: self.allow_stdio,
             allow_monotonic_clock: self.allow_monotonic_clock,
             allow_deterministic_rng: self.allow_deterministic_rng,
+            fs_allow: PolicyRules::new(),
+            fs_deny: PolicyRules::new(),
+            net_allow: PolicyRules::new(),
+            net_deny: PolicyRules::new(),
+            env_allow: PolicyRules::new(),
+            env_deny: PolicyRules::new(),
+            proc_allow: PolicyRules::new(),
+            proc_deny: PolicyRules::new(),
             limits: self.limits,
-            ..Self::pure_dependency()
         };
         self.copy_rules_to(out, CapSet::ALL, alloc)
     }

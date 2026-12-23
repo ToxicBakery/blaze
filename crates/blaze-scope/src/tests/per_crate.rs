@@ -175,7 +175,7 @@ pub mod o {} pub mod p {}
         (Some(bump), 4, true, true), (Some(bump), 4, false, true),
     ] {
         let par = Reversed::default();
-        let opts = ResolveOpts { parallel_bump, par_workers, write_inner };
+        let opts = ResolveOpts { parallel_bump, par_workers, write_inner, ..ResolveOpts::default() };
         let got = resolve_crate_verified_with(&input, &[], Sysroot::default(), &texts, 0, &par, prepares, opts, bump).expect("reverse solve");
         assert_eq!(par.mapped_write.get(), mapped && cfg!(feature = "parallel"));
         assert_eq!(got.record[..], serial.record[..]);
@@ -192,7 +192,7 @@ pub mod o {} pub mod p {}
         let local = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("crate frame");
         let erased = blaze_own::Erased::new(&local);
         let par = ThreadPar::new(4);
-        let opts = ResolveOpts { parallel_bump: Some(bump), par_workers: 4, write_inner: true };
+        let opts = ResolveOpts { parallel_bump: Some(bump), par_workers: 4, write_inner: true, ..ResolveOpts::default() };
         let got = resolve_crate_verified_with(&input, &[], Sysroot::default(), &texts, 0, &par, prepares, opts, erased.bump()).expect("threaded solve");
         assert_eq!(got.record[..], serial.record[..]);
         assert_eq!(got.inner[..], serial.inner[..]);

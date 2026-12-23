@@ -260,18 +260,71 @@ pub struct CrateGraph<'a, N> {
     /// By index: bit `s` set when the crate is [`Sysroot::all`]'s `s`-th or built into it; such
     /// a crate is resolved before that sysroot crate and cannot name it.
     built_from: GuardedVec<'a, u8>,
+    /// For per-crate resolution: `(id, mask)` gives the outer sysroot roles that `id` is built into
+    /// when those sysroot crates are absent from this crate-local graph.
+    outer_built_into: Option<(CrateId, u8)>,
     alloc: Alloc<'a>,
+}
+
+/// Computes the 5-bit `built_from` mask for every crate in a graph of `n` crates.
+/// Bit `s` is set on crate `c` when `c` is sysroot role `s` (`[core, alloc, std, proc_macro, bstd]`)
+/// or a transitive dependency of that sysroot role.
+pub fn built_from_sysroot<'a, 'd>(
+    n: usize,
+    sysroot: [Option<usize>; 5],
+    deps_of: impl Fn(usize) -> &'d [(&'d str, usize)],
+    alloc: Alloc<'a>,
+) -> GuardedVec<'a, u8> {
+    let mut built_from: GuardedVec<'a, u8> = GuardedVec::with_capacity_in(n, alloc);
+    built_from.resize(n, 0);
+    let mut stack = guard(Vec::new(), alloc);
+    for (bit, s) in sysroot.iter().enumerate() {
+        let Some(s) = *s else { continue };
+        if s >= n {
+            continue;
+        }
+        with alloc = alloc { stack.0.push(s); }
+        while let Some(c) = stack.0.pop() {
+            let Some(bits) = built_from.get_mut(c) else { continue };
+            if (*bits & (1u8 << bit)) != 0 {
+                continue;
+            }
+            *bits |= 1u8 << bit;
+            for &(_, dep) in deps_of(c) {
+                if dep < n {
+                    with alloc = alloc { stack.0.push(dep); }
+                }
+            }
+        }
+    }
+    built_from
 }
 
 impl<'a, N: Name> CrateGraph<'a, N> {
     /// The graph of `crates` (each dependency an index into it), ordered.
     pub fn new_in(crates: GuardedVec<'a, GraphCrate<'a, N>>, sysroot: Sysroot, alloc: Alloc<'a>) -> Result<CrateGraph<'a, N>, GraphError<'a, N>> {
         with alloc = alloc {
-            Self::build(crates, sysroot)
+            Self::build(crates, sysroot, None)
         }
     }
 
-    fn build(crates: GuardedVec<'a, GraphCrate<'a, N>>, sysroot: Sysroot) -> Result<Self, GraphError<'a, N>> using alloc: Alloc<'a> {
+    /// Like [`Self::new_in`], with outer sysroot roles that one crate is built into.
+    pub fn new_in_with_outer(
+        crates: GuardedVec<'a, GraphCrate<'a, N>>,
+        sysroot: Sysroot,
+        outer_built_into: Option<(CrateId, u8)>,
+        alloc: Alloc<'a>,
+    ) -> Result<CrateGraph<'a, N>, GraphError<'a, N>> {
+        with alloc = alloc {
+            Self::build(crates, sysroot, outer_built_into)
+        }
+    }
+
+    fn build(
+        crates: GuardedVec<'a, GraphCrate<'a, N>>,
+        sysroot: Sysroot,
+        outer_built_into: Option<(CrateId, u8)>,
+    ) -> Result<Self, GraphError<'a, N>> using alloc: Alloc<'a> {
         let n = crates.len();
         if n > MAX_GRAPH_CRATES {
             return Err(GraphError::TooMany { crates: n });
@@ -309,6 +362,11 @@ impl<'a, N: Name> CrateGraph<'a, N> {
                 for d in source.deps.iter() {
                     stack.0.push(d.krate.0);
                 }
+            }
+        }
+        if let Some((k, mask)) = outer_built_into {
+            if let Some(bits) = built_from.get_mut(k.index()) {
+                *bits |= mask;
             }
         }
         // Dependents, as a flat list of (dependency, dependent) sorted by dependency: the
@@ -363,7 +421,12 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         if order.len() < n {
             return Err(GraphError::Cycle { crates: cycle_of(&crates, left.0.as_slice(), &built_from) });
         }
-        Ok(CrateGraph { crates, sysroot, order, wave, built_from, alloc })
+        Ok(CrateGraph { crates, sysroot, order, wave, built_from, outer_built_into, alloc })
+    }
+
+    /// Returns the 5-bit sysroot role mask that `id` is built into.
+    pub fn built_from(&self, id: CrateId) -> u8 {
+        self.built_from.get(id.index()).copied().unwrap_or(0)
     }
 
     pub fn crates(&self) -> &[GraphCrate<'a, N>] {
@@ -429,6 +492,10 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         let blaze = implicit.std.blaze_edition().filter(|edition| edition.forces_cap_prelude());
         // A sysroot crate is nameable from the crates resolved after it (`sysroot_before`).
         let built_from = self.built_from.get(id.index()).copied()?;
+        let outer_mask = match self.outer_built_into {
+            Some((k, mask)) if k == id => mask,
+            Some(_) | None => 0,
+        };
         let not_self = |k: Option<CrateId>| {
             k.filter(|k| sys.all().iter().enumerate().all(|(bit, s)| *s != Some(*k) || sysroot_before(built_from, bit)))
         };
@@ -453,7 +520,17 @@ impl<'a, N: Name> CrateGraph<'a, N> {
                 }
                 let krate = Sysroot::crate_of(unit);
                 let kept = not_self(krate);
+                let built_into_outer = krate.is_none() && match name {
+                    "core" => (outer_mask & (1 << 0)) != 0,
+                    "proc_macro" => (outer_mask & (1 << 3)) != 0,
+                    "std" => match implicit.std {
+                        blaze_unit_graph::StdIs::Rust => (outer_mask & (1 << 2)) != 0,
+                        blaze_unit_graph::StdIs::Bstd(_) => (outer_mask & (1 << 4)) != 0,
+                    },
+                    _ => false,
+                };
                 match (krate, kept) {
+                    (None, _) if built_into_outer => dropped.push(DroppedExtern { name, why: ExternGone::BuiltInto { krate: id } }),
                     (None, _) => dropped.push(DroppedExtern { name, why: ExternGone::NotInGraph }),
                     (Some(krate), None) => dropped.push(DroppedExtern { name, why: ExternGone::BuiltInto { krate } }),
                     (Some(_), Some(_)) => {}
@@ -473,7 +550,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         } else if let Some(blaze) = blaze {
             if let Some(krate) = not_self(sys.bstd) {
                 (None, Some(PreludePath { krate, path: [word("prelude"), word(blaze.prelude())] }))
-            } else if sys.bstd.is_some() && attrs.no_std {
+            } else if (sys.bstd.is_some() || (outer_mask & (1 << 4)) != 0) && attrs.no_std {
                 // A `#![no_std]` crate built into `bstd` cannot import `bstd` without a cycle.
                 // Give it `core` for `macro_use` and the syntax-edition prelude.
                 let injected = prelude.iter().find(|d| d.name == word("core")).map(|d| d.krate);
@@ -877,5 +954,40 @@ mod tests {
         .expect("no cycle");
         let libc = fixture_externs(&g, CrateId(3), RootAttrs::default());
         assert_eq!(&libc.dropped[..], &[DroppedExtern { name: "std", why: ExternGone::BuiltInto { krate: CrateId(2) } }]);
+    }
+
+    #[test]
+    fn per_crate_built_into_bstd_matches_whole_graph() {
+        let mut whole_crates = GuardedVec::new_in(a());
+        whole_crates.extend([
+            krate("core", &[], rust()),
+            krate("sub", &[("core", 0)], blaze()),
+            krate("bstd", &[("core", 0), ("sub", 1)], rust()),
+        ]);
+        let whole_sys = Sysroot { core: Some(CrateId(0)), bstd: Some(CrateId(2)), ..Sysroot::default() };
+        let whole = match CrateGraph::new_in(whole_crates, whole_sys, a()) {
+            Ok(g) => g,
+            Err(why) => panic!("whole graph failed: {why:?}"),
+        };
+        let mask = whole.built_from(CrateId(1));
+        assert_ne!(mask & (1 << 4), 0);
+
+        let mut local_crates = GuardedVec::new_in(a());
+        local_crates.extend([
+            krate("core", &[], rust()),
+            krate("sub", &[("core", 0)], blaze()),
+        ]);
+        let local_sys = Sysroot { core: Some(CrateId(0)), ..Sysroot::default() };
+        let local = match CrateGraph::new_in_with_outer(local_crates, local_sys, Some((CrateId(1), mask)), a()) {
+            Ok(g) => g,
+            Err(why) => panic!("local graph failed: {why:?}"),
+        };
+        let attrs = RootAttrs { no_std: true, ..RootAttrs::default() };
+        let w = fixture_externs(&whole, CrateId(1), attrs);
+        let l = fixture_externs(&local, CrateId(1), attrs);
+        assert_eq!(names(&l.prelude).as_slice(), names(&w.prelude).as_slice());
+        assert_eq!(l.macro_use, w.macro_use);
+        assert_eq!(l.std_prelude, w.std_prelude);
+        assert_eq!(l.dropped.as_slice(), &[DroppedExtern { name: "std", why: ExternGone::BuiltInto { krate: CrateId(1) } }]);
     }
 }

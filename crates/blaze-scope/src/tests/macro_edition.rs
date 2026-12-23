@@ -205,7 +205,7 @@ fn serial_and_batched_calls_follow_the_package_across_file_suffixes() {
             let prepares = Prepares::new_in(bump);
             // Independent modules make both calls ready in one wave. Serial.map also
             // exercises the ParHost dispatch deterministically with two workers enabled.
-            for opts in [ResolveOpts::default(), ResolveOpts { parallel_bump: Some(bump), par_workers: 2, write_inner: true }] {
+            for opts in [ResolveOpts::default(), ResolveOpts { parallel_bump: Some(bump), par_workers: 2, write_inner: true, ..ResolveOpts::default() }] {
                 let solved = resolve_crate_verified_with(&krate, &[], Sysroot::default(), &texts, 0, &Serial, prepares, opts, bump)
                     .expect("solve both child modules");
                 let c = solved.names;

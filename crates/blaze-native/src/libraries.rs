@@ -181,6 +181,20 @@ fn find(table: &[(&str, &'static str)], name: &str) -> Option<&'static str> {
     table.iter().find(|(written, _)| *written == name).map(|(_, path)| *path)
 }
 
+/// Resolve a dylib from the pinned Linux clang toolchain shelf (`/toolchain/clang/lib`),
+/// or fall back to [`source`] for all other platform libraries.
+pub fn shelf_source(platform: Platform, library: Library<'_>) -> Result<Source<'_>, LibraryError<'_>> {
+    match (platform, library.kind) {
+        (Platform::LinuxArm64 | Platform::LinuxX86_64, LibraryKind::Dylib) if library.name == "clang" => {
+            Ok(Source::Linked(Linked { library, platform, install: "libclang.so" }))
+        }
+        (Platform::MacosArm64, LibraryKind::Dylib | LibraryKind::Framework)
+        | (Platform::LinuxArm64 | Platform::LinuxX86_64, LibraryKind::Dylib | LibraryKind::Framework) => {
+            source(platform, library)
+        }
+    }
+}
+
 /// Where the install name of `library` on `platform` comes from, or why it has none.
 pub fn source(platform: Platform, library: Library<'_>) -> Result<Source<'_>, LibraryError<'_>> {
     match (platform, library.kind) {

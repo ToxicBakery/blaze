@@ -1405,7 +1405,9 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     },
                     None => crate::expansions::KeptExpansions::none(alloc),
                 };
-                match resolve_crate_decoded(&local_input, &deps, local_sysroot, sources, at, par, leak_private, prepares, &kept_expansions, ResolveOpts::default(), bump) {
+                let built_into_sysroot = u32::try_from(at).ok().map_or(0, |k| graph.built_from(CrateId(k)));
+                let opts = ResolveOpts { built_into_sysroot, ..ResolveOpts::default() };
+                match resolve_crate_decoded(&local_input, &deps, local_sysroot, sources, at, par, leak_private, prepares, &kept_expansions, opts, bump) {
                     Ok(done) => {
                         let expansions = if keeper.is_some() {
                             par.stage(crate::task::Stage::ExpansionsRecord);
@@ -1992,8 +1994,9 @@ fn with_names<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par, R>(
         deps: own_deps,
     });
     slots.push(None);
-    let graph = CrateGraph::new_in(graph_crates, sysroot, alloc).map_err(|e| CrateScopeError::Names(NamesError::Graph(e)))?;
     let id = CrateId(u32::try_from(deps.len()).map_err(|_| CrateScopeError::NoSuchDep { krate: input.name, name: input.name, index: deps.len() })?);
+    let outer_built_into = (opts.built_into_sysroot != 0).then_some((id, opts.built_into_sysroot));
+    let graph = CrateGraph::new_in_with_outer(graph_crates, sysroot, outer_built_into, alloc).map_err(|e| CrateScopeError::Names(NamesError::Graph(e)))?;
     let asked = Asked::new_in(bump);
     let built = Built { crates: &slots, by_prefix: &by_prefix, asked: Some(&asked) };
     // Each handed crate's facts decide what it reaches (`Need`) and the record's reach list.

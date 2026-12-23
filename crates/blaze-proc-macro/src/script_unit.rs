@@ -707,9 +707,43 @@ pub fn script_dedicated_dir(script_root: &str) -> Option<&str> {
 }
 
 /// Scan a build script source file for `mod`, `include!`, `include_str!`, and `include_bytes!`
-/// paths. Keep literals atomic and drop comments.
+/// paths within its own package root. Keep literals atomic and drop comments.
 pub fn script_modules(
     file: &Path,
+    explicit_path_anchor: bool,
+    text: &str,
+    visit: impl FnMut(&Path, ScriptInput) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    scan_script_modules(file, blaze_expand::SourceOrigin::Package, "", explicit_path_anchor, text, visit)
+}
+
+/// Scan a workspace-member build script source file for `mod`, `include!`, `include_str!`,
+/// and `include_bytes!` paths within the checkout root.
+///
+/// `file_in_checkout` is the source path relative to the workspace checkout root.
+/// `manifest_pkg` is the member package directory relative to the checkout root.
+/// Include callbacks receive checkout-relative paths.
+pub fn script_modules_in_checkout(
+    file_in_checkout: &Path,
+    manifest_pkg: &str,
+    explicit_path_anchor: bool,
+    text: &str,
+    visit: impl FnMut(&Path, ScriptInput) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    scan_script_modules(
+        file_in_checkout,
+        blaze_expand::SourceOrigin::Checkout,
+        manifest_pkg,
+        explicit_path_anchor,
+        text,
+        visit,
+    )
+}
+
+fn scan_script_modules(
+    file: &Path,
+    origin: blaze_expand::SourceOrigin,
+    manifest_pkg: &str,
     explicit_path_anchor: bool,
     text: &str,
     mut visit: impl FnMut(&Path, ScriptInput) -> std::io::Result<()>,
@@ -752,14 +786,21 @@ pub fn script_modules(
                 if !remaining.is_empty() || decoded.is_empty() || decoded.contains(['\0', '\\', ':']) {
                     return Err(unresolved());
                 }
-                let (folder, written) = if manifest {
-                    ("", decoded.strip_prefix('/').ok_or_else(unresolved)?)
+                let (root, folder, written) = if manifest {
+                    (
+                        blaze_expand::ReadRoot { origin, package: manifest_pkg },
+                        "",
+                        decoded.strip_prefix('/').ok_or_else(unresolved)?,
+                    )
                 } else {
-                    (parent.to_str().ok_or_else(unresolved)?, decoded.as_str())
+                    (
+                        blaze_expand::ReadRoot { origin, package: "" },
+                        parent.to_str().ok_or_else(unresolved)?,
+                        decoded.as_str(),
+                    )
                 };
                 // Expansion resolves '..' lexically, even when a cancelled
                 // directory does not exist or is a symlink.
-                let root = blaze_expand::ReadRoot { origin: blaze_expand::SourceOrigin::Package, package: "" };
                 let parts = blaze_expand::include_target(root, folder, written, alloc).map_err(|error| {
                     std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{}: {decoded}: {error}", file.display()))
                 })?;
@@ -940,7 +981,7 @@ fn script_module_file(pkg: &Path, rel: &Path) -> std::io::Result<Option<(String,
 /// module files of the script. Ordinary library and test edits stay out of the key unless
 /// the script names those files.
 pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, std::io::Error> {
-    digest_script(pkg_dir, script_root, None)
+    digest_script(pkg_dir, None, script_root, None)
 }
 
 /// Return the legacy files pin and the static include candidates from the same walk.
@@ -951,12 +992,39 @@ pub fn script_files_digest_with_reads(
     script_root: &str,
 ) -> std::io::Result<(String, crate::include_reads::ReadSet)> {
     let mut reads = crate::include_reads::ReadSet::default();
-    let digest = digest_script(pkg_dir, script_root, Some(&mut reads))?;
+    let digest = digest_script(pkg_dir, None, script_root, Some(&mut reads))?;
+    Ok((digest, reads))
+}
+
+/// Digest a workspace member's build script files, allowing `include*!` targets inside
+/// `workspace_root` outside `pkg_rel`.
+pub fn script_files_digest_in_workspace(
+    workspace_root: &Path,
+    pkg_rel: &str,
+    script_root: &str,
+) -> std::io::Result<String> {
+    let norm_pkg = pkg_rel.trim_start_matches("./").trim_matches('/');
+    let pkg_dir = if norm_pkg.is_empty() { workspace_root.to_path_buf() } else { workspace_root.join(norm_pkg) };
+    digest_script(&pkg_dir, Some((workspace_root, norm_pkg)), script_root, None)
+}
+
+/// Digest a workspace member's build script files and return its static include reads,
+/// recording workspace-level includes under `Scope::Workspace`.
+pub fn script_files_digest_in_workspace_with_reads(
+    workspace_root: &Path,
+    pkg_rel: &str,
+    script_root: &str,
+) -> std::io::Result<(String, crate::include_reads::ReadSet)> {
+    let norm_pkg = pkg_rel.trim_start_matches("./").trim_matches('/');
+    let pkg_dir = if norm_pkg.is_empty() { workspace_root.to_path_buf() } else { workspace_root.join(norm_pkg) };
+    let mut reads = crate::include_reads::ReadSet::default();
+    let digest = digest_script(&pkg_dir, Some((workspace_root, norm_pkg)), script_root, Some(&mut reads))?;
     Ok((digest, reads))
 }
 
 fn digest_script(
     pkg_dir: &Path,
+    workspace: Option<(&Path, &str)>,
     script_root: &str,
     mut reads: Option<&mut crate::include_reads::ReadSet>,
 ) -> std::io::Result<String> {
@@ -965,17 +1033,35 @@ fn digest_script(
     let mut includes = std::collections::BTreeSet::new();
     let package = pkg_dir.canonicalize()?;
     let package_dir = open_root(&package)?;
+    let workspace_open = match workspace {
+        Some((ws_root, pkg_rel)) => {
+            let ws_canon = ws_root.canonicalize()?;
+            if !package.starts_with(&ws_canon) {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("package outside workspace root: {}", package.display()),
+                ));
+            }
+            let ws_dir = open_root(&ws_canon)?;
+            Some((ws_canon, ws_dir, pkg_rel))
+        }
+        None => None,
+    };
     // Keep local module aliases, but walk the resolved target from a pinned
     // directory. Reopening the absolute path could follow a substituted link.
     // Bound all materialized files, including aliases, before read_bytes grows
     // its buffer. Scanned sources stay resident until the sorted hash pass.
     let mut bytes_left = RunLimits::STANDARD.memory;
-    let mut read_input = |full: &Path| -> std::io::Result<Vec<u8>> {
-        let relative = full.strip_prefix(&package).map_err(|_| {
-            Error::new(ErrorKind::PermissionDenied, format!("script input outside package: {}", full.display()))
+    let mut read_input = |full: &Path, in_workspace: bool| -> std::io::Result<Vec<u8>> {
+        let (base, dir_handle) = match (in_workspace, workspace_open.as_ref()) {
+            (true, Some((ws_canon, ws_dir, _))) => (ws_canon.as_path(), ws_dir),
+            (false, _) | (true, None) => (package.as_path(), &package_dir),
+        };
+        let relative = full.strip_prefix(base).map_err(|_| {
+            Error::new(ErrorKind::PermissionDenied, format!("script input outside root: {}", full.display()))
         })?;
         let name = relative.to_str().ok_or_else(|| Error::new(ErrorKind::InvalidData, "non-UTF-8 script target"))?;
-        let file = open_relative(&package_dir, &name.replace(std::path::MAIN_SEPARATOR, "/"))?.ok_or_else(|| {
+        let file = open_relative(dir_handle, &name.replace(std::path::MAIN_SEPARATOR, "/"))?.ok_or_else(|| {
             Error::new(ErrorKind::NotFound, format!("missing script input: {name}"))
         })?;
         let before = file.metadata()?;
@@ -1038,49 +1124,90 @@ fn digest_script(
     // Only ancestors form cycles. Two aliases of one file can have different
     // child directories, as can default and explicit paths to the same file.
     enum Pending {
-        Enter { rel: String, canonical: PathBuf, explicit_path_anchor: Option<bool> },
+        Enter { rel: String, canonical: PathBuf, explicit_path_anchor: Option<bool>, in_workspace: bool },
         Leave(PathBuf),
     }
     let mut visited_canonical = std::collections::BTreeSet::new();
     let mut scanned = std::collections::BTreeSet::new();
     let mut checked = std::collections::BTreeSet::new();
-    let mut pending = vec![Pending::Enter { rel: root, canonical, explicit_path_anchor: Some(true) }];
+    let mut pending = vec![Pending::Enter { rel: root, canonical, explicit_path_anchor: Some(true), in_workspace: false }];
     while let Some(next) = pending.pop() {
         match next {
             Pending::Leave(canonical) => {
                 visited_canonical.remove(&canonical);
             }
-            Pending::Enter { rel, canonical, explicit_path_anchor } => {
+            Pending::Enter { rel, canonical, explicit_path_anchor, in_workspace } => {
+                let seen_key = if in_workspace { format!("../{rel}") } else { rel.clone() };
                 // Preserve link spelling even for identical targets. Trailing slashes
                 // distinguish these sorted records from ordinary source files.
+                let link_base = match (in_workspace, workspace_open.as_ref()) {
+                    (true, Some((ws_canon, _, _))) => ws_canon.as_path(),
+                    (false, _) | (true, None) => package.as_path(),
+                };
                 for part in Path::new(&rel).ancestors() {
-                    if part.as_os_str().is_empty() || !checked.insert(part.to_owned()) {
+                    if part.as_os_str().is_empty() || !checked.insert((in_workspace, part.to_owned())) {
                         break;
                     }
-                    let path = package.join(part);
+                    let path = link_base.join(part);
                     if path.symlink_metadata()?.is_symlink() {
                         let target = std::fs::read_link(&path)?;
-                        let local = target.strip_prefix(&package).or_else(|_| target.strip_prefix(pkg_dir)).unwrap_or(&target);
+                        let local = target.strip_prefix(link_base).or_else(|_| target.strip_prefix(pkg_dir)).unwrap_or(&target);
                         let text = local.to_str().ok_or_else(|| {
                             std::io::Error::new(std::io::ErrorKind::InvalidData, format!("non-UTF-8 link target: {}", path.display()))
                         })?;
-                        seen.insert(format!("{}/", part.display()), Some(text.replace(std::path::MAIN_SEPARATOR, "/")));
+                        let link_key = if in_workspace {
+                            format!("../{}/", part.display())
+                        } else {
+                            format!("{}/", part.display())
+                        };
+                        seen.insert(link_key, Some(text.replace(std::path::MAIN_SEPARATOR, "/")));
                     }
                 }
-                let source = seen.entry(rel.clone()).or_default();
+                let source = seen.entry(seen_key.clone()).or_default();
                 let Some(explicit_path_anchor) = explicit_path_anchor else { continue };
-                if !visited_canonical.contains(&canonical) && scanned.insert((rel.clone(), explicit_path_anchor)) {
+                if !visited_canonical.contains(&canonical) && scanned.insert((seen_key.clone(), explicit_path_anchor)) {
                     visited_canonical.insert(canonical.clone());
                     let text = match source {
                         Some(text) => text,
-                        None => source.insert(String::from_utf8(read_input(&canonical)?).map_err(|error| {
+                        None => source.insert(String::from_utf8(read_input(&canonical, in_workspace)?).map_err(|error| {
                             Error::new(ErrorKind::InvalidData, format!("invalid UTF-8 in {rel}: {error}"))
                         })?),
                     };
                     pending.push(Pending::Leave(canonical));
-                    script_modules(Path::new(&rel), explicit_path_anchor, text, |candidate, input| {
+                    let mut handle_candidate = |candidate: &Path, input: ScriptInput| -> std::io::Result<()> {
                         step()?;
-                        let resolved = script_module_file(&package, candidate)?;
+                        let (cand_in_ws, cand_rel): (bool, PathBuf) = match (workspace_open.as_ref(), input) {
+                            (Some((_, _, pkg_rel)), ScriptInput::IncludeSource | ScriptInput::IncludeData) => {
+                                if pkg_rel.is_empty() {
+                                    (false, candidate.to_path_buf())
+                                } else if let Ok(stripped) = candidate.strip_prefix(pkg_rel) {
+                                    if stripped.as_os_str().is_empty() {
+                                        (true, candidate.to_path_buf())
+                                    } else {
+                                        (false, stripped.to_path_buf())
+                                    }
+                                } else {
+                                    (true, candidate.to_path_buf())
+                                }
+                            }
+                            (Some((_, _, pkg_rel)), ScriptInput::Module { .. }) => {
+                                if !in_workspace && !pkg_rel.is_empty() {
+                                    if let Ok(stripped) = candidate.strip_prefix(pkg_rel) {
+                                        (false, stripped.to_path_buf())
+                                    } else {
+                                        (true, candidate.to_path_buf())
+                                    }
+                                } else {
+                                    (in_workspace, candidate.to_path_buf())
+                                }
+                            }
+                            (None, _) => (false, candidate.to_path_buf()),
+                        };
+                        let (base_root, dir_handle, scope) = match (cand_in_ws, workspace_open.as_ref()) {
+                            (true, Some((ws_canon, ws_dir, _))) => (ws_canon.as_path(), ws_dir, Scope::Workspace),
+                            (false, _) | (true, None) => (package.as_path(), &package_dir, Scope::Package),
+                        };
+                        let resolved = script_module_file(base_root, &cand_rel)?;
                         let explicit_path_anchor = match input {
                             ScriptInput::Module { explicit } => Some(explicit),
                             ScriptInput::IncludeSource | ScriptInput::IncludeData => {
@@ -1088,34 +1215,45 @@ fn digest_script(
                                     if reads.is_some() {
                                         // A local sidecar verifies the logical spelling, so
                                         // it cannot accept a link to a regular target.
-                                        if open_relative(&package_dir, name)?.is_none() {
+                                        if open_relative(dir_handle, name)?.is_none() {
                                             return Err(Error::new(ErrorKind::NotFound, format!("include disappeared during walk: {name}")));
                                         }
-                                        includes.insert(name.clone());
+                                        let key = if cand_in_ws { format!("../{name}") } else { name.clone() };
+                                        includes.insert(key);
                                     }
                                 } else {
-                                    let path = candidate.to_str().ok_or_else(|| {
+                                    let path = cand_rel.to_str().ok_or_else(|| {
                                         Error::new(ErrorKind::InvalidData, "non-UTF-8 include candidate")
                                     })?;
                                     let path = path.replace(std::path::MAIN_SEPARATOR, "/");
                                     // Module probing treats directories and non-directory
                                     // ancestors like missing alternatives. An include must
                                     // establish actual absence under the sidecar's rules.
-                                    if open_relative(&package_dir, &path)?.is_some() {
+                                    if open_relative(dir_handle, &path)?.is_some() {
                                         return Err(Error::new(ErrorKind::InvalidData, format!("include appeared during walk: {path}")));
                                     }
                                     if let Some(set) = reads.as_deref_mut() {
-                                        set.record(Scope::Package, &path, None)?;
+                                        set.record(scope, &path, None)?;
                                     }
                                 }
                                 matches!(input, ScriptInput::IncludeSource).then_some(true)
                             }
                         };
                         if let Some((rel, canonical)) = resolved {
-                            pending.push(Pending::Enter { rel, canonical, explicit_path_anchor });
+                            pending.push(Pending::Enter { rel, canonical, explicit_path_anchor, in_workspace: cand_in_ws });
                         }
                         Ok(())
-                    })?;
+                    };
+                    if let Some((_, _, pkg_rel)) = workspace_open.as_ref() {
+                        let file_in_checkout = if in_workspace || pkg_rel.is_empty() {
+                            PathBuf::from(&rel)
+                        } else {
+                            Path::new(pkg_rel).join(&rel)
+                        };
+                        script_modules_in_checkout(&file_in_checkout, pkg_rel, explicit_path_anchor, text, handle_candidate)?;
+                    } else {
+                        script_modules(Path::new(&rel), explicit_path_anchor, text, handle_candidate)?;
+                    }
                 }
             }
         }
@@ -1123,18 +1261,26 @@ fn digest_script(
     // Keep the wire order independent of discovery order.
     let mut hasher = crate::module::FilesHasher::new();
     for (norm, source) in seen {
+        let (in_ws, rel_path, scope) = match norm.strip_prefix("../") {
+            Some(ws_rel) => (true, ws_rel, Scope::Workspace),
+            None => (false, norm.as_str(), Scope::Package),
+        };
         let bytes = match source {
             Some(text) => text.into_bytes(),
             None => {
-                let (_, full) = script_module_file(&package, Path::new(&norm))?.ok_or_else(|| {
+                let base_root = match (in_ws, workspace_open.as_ref()) {
+                    (true, Some((ws_canon, _, _))) => ws_canon.as_path(),
+                    (false, _) | (true, None) => package.as_path(),
+                };
+                let (_, full) = script_module_file(base_root, Path::new(rel_path))?.ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing script input: {norm}"))
                 })?;
-                read_input(&full)?
+                read_input(&full, in_ws)?
             }
         };
         if let Some(set) = reads.as_deref_mut() {
             if includes.contains(&norm) {
-                set.record(Scope::Package, &norm, Some(&bytes))?;
+                set.record(scope, rel_path, Some(&bytes))?;
             }
         }
         hasher.update_file(norm.as_str(), bytes.as_slice());
@@ -3112,5 +3258,49 @@ mod tests {
                 .required("fallback must return Some for lock_b");
             assert_ne!(d_lock_a, d_lock_b, "{label}: must fall back to lock walk instead of matching invalid wasm root");
         }
+    }
+
+    #[test]
+    fn workspace_member_script_digest_allows_checkout_includes_and_rejects_escape() {
+        let dir = temp("workspace-checkout-include");
+        let pkg = dir.join("crates/app");
+        fs::create_dir_all(&pkg).required("create member dir");
+        fs::write(dir.join("VERSION"), b"1.2.3\n").required("write VERSION");
+        fs::write(pkg.join("Cargo.toml"), b"[package]\nname = \"app\"\nversion = \"0.1.0\"\n").required("write Cargo.toml");
+        fs::write(
+            pkg.join("build.rs"),
+            b"const VER: &str = include_str!(\"../../VERSION\");\nfn main() { let _ = VER; }\n",
+        )
+        .required("write build.rs");
+
+        // Package-scoped digest rejects traversal outside the member directory.
+        let pkg_err = super::script_files_digest(&pkg, "build.rs");
+        assert!(pkg_err.is_err(), "package-scoped digest must reject ../../VERSION");
+
+        // Workspace-scoped digest accepts checkout-root includes and records Scope::Workspace.
+        let (pin_a, reads_a) = super::script_files_digest_in_workspace_with_reads(&dir, "crates/app", "build.rs")
+            .required("workspace digest a");
+        let pin_plain = super::script_files_digest_in_workspace(&dir, "crates/app", "build.rs")
+            .required("workspace digest plain");
+        assert_eq!(pin_a, pin_plain);
+        let mut expected = crate::include_reads::ReadSet::default();
+        expected.record(crate::include_reads::Scope::Workspace, "VERSION", Some(b"1.2.3\n")).required("expected read");
+        assert_eq!(reads_a, expected);
+
+        // Editing the checkout-root file changes the member digest.
+        fs::write(dir.join("VERSION"), b"1.2.4\n").required("update VERSION");
+        let pin_b = super::script_files_digest_in_workspace(&dir, "crates/app", "build.rs")
+            .required("workspace digest b");
+        assert_ne!(pin_a, pin_b);
+
+        // Traversal past the workspace checkout root stays forbidden.
+        fs::write(
+            pkg.join("build.rs"),
+            b"const ESC: &str = include_str!(\"../../../outside.txt\");\nfn main() { let _ = ESC; }\n",
+        )
+        .required("write escaping build.rs");
+        let escape_err = super::script_files_digest_in_workspace(&dir, "crates/app", "build.rs");
+        assert!(escape_err.is_err(), "workspace-scoped digest must reject traversal past checkout root");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

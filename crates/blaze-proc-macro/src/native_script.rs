@@ -366,13 +366,13 @@ pub(crate) fn listed_workspace_with_dirs<'a>(
     let Some(crate::script_sandbox::Node::Folder(names)) = tree.node("").map_err(|e| failed(e.to_string()))? else {
         return Err(failed("missing workspace directory".to_owned()));
     };
-    let entries = list_files(root, folder, true, alloc, |path| {
+    let mut entries = list_files(root, folder, true, alloc, |path| {
         path.contains('/') || names.binary_search_by(|(name, _)| name.as_slice().cmp(path.as_bytes())).is_ok()
     })?;
-    // Allow regular-file symlinks whose canonical target stays inside the workspace root.
-    // Reject directory symlinks, broken symlinks, links that escape, and special files.
+    // Allow file and directory symlinks whose canonical target stays inside the workspace root.
+    // Reject broken symlinks, links that escape, and special files.
     let mut ws_real: Option<std::path::PathBuf> = None;
-    for entry in &entries {
+    for entry in entries.as_mut_slice() {
         match entry.kind {
             bstd::fs::EntryKind::Dir | bstd::fs::EntryKind::File => {}
             bstd::fs::EntryKind::Link => {
@@ -391,7 +391,12 @@ pub(crate) fn listed_workspace_with_dirs<'a>(
                 let meta = std::fs::metadata(&target).map_err(|_| {
                     failed(format!("cannot certify workspace entry {} ({:?})", entry.name, entry.kind))
                 })?;
-                if !target.starts_with(root_canon) || !meta.is_file() {
+                if !target.starts_with(root_canon) {
+                    return Err(failed(format!("cannot certify workspace entry {} ({:?})", entry.name, entry.kind)));
+                }
+                if meta.is_dir() {
+                    entry.kind = bstd::fs::EntryKind::Dir;
+                } else if !meta.is_file() {
                     return Err(failed(format!("cannot certify workspace entry {} ({:?})", entry.name, entry.kind)));
                 }
             }
@@ -903,10 +908,12 @@ mod stored_tests {
 
     #[cfg(unix)]
     #[test]
-    fn coarse_workspace_reads_refuse_directory_links() {
-        use crate::script_sandbox::{RealRoot, Tree};
+    fn coarse_workspace_reads_allow_internal_directory_links_and_refuse_escapes() {
+        use crate::script_sandbox::{RealRoot, Tree, answer_now};
         let (root, out, _) = folders("workspace-link");
         let checkout = root.join("out");
+        let outside = root.join("outside-dir");
+        std::fs::create_dir(&outside).required("outside directory");
         std::fs::create_dir(checkout.join("nested")).required("directory");
         let tree = Tree::Dir(RealRoot::resolve(&checkout).required("workspace"));
         let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).required("fs root");
@@ -915,6 +922,11 @@ mod stored_tests {
         let entries = super::listed_workspace_with_dirs(&dir, &out, &tree, alloc).required("direct subtree");
         assert_eq!(entries[0].name, "nested");
         std::os::unix::fs::symlink("nested", checkout.join("alias")).required("link");
+        let linked = super::listed_workspace_with_dirs(&dir, &out, &tree, alloc).required("internal directory link");
+        assert!(linked.iter().any(|e| e.name == "alias" && e.kind == bstd::fs::EntryKind::Dir));
+        let digest = answer_now(&tree, "dir:alias").required("certified directory link");
+        assert!(digest.is_some());
+        std::os::unix::fs::symlink(&outside, checkout.join("escape")).required("escape link");
         assert!(super::listed_workspace_with_dirs(&dir, &out, &tree, alloc).is_err());
         std::fs::remove_dir_all(root).required("cleanup");
     }
@@ -2178,6 +2190,16 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     vars.push(("PATH", path.0.as_str()));
     vars.push(("TMPDIR", tmp_dir.0.as_str()));
     vars.push(("TMPPREFIX", zsh_tmp_prefix.0.as_str()));
+    let shelf_lib = if matches!(c.sysroot_kind, Sysroot::LinuxHost | Sysroot::Pinned { .. }) && !c.shelf.dir.is_empty() {
+        let mut dir = guard(CapString::from_str(c.shelf.dir), alloc);
+        dir.0.push_str("/lib");
+        Some(dir)
+    } else {
+        None
+    };
+    if let Some(lib_dir) = shelf_lib.as_ref() {
+        vars.push(("LD_LIBRARY_PATH", lib_dir.0.as_str()));
+    }
     // Hermetic deterministic output for `vergen` / `smolgen` build scripts (zero ambient `git`).
     vars.push(("VERGEN_IDEMPOTENT", "true"));
     if xcode_dev_dir.is_some() {
