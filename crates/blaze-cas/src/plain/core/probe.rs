@@ -266,7 +266,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let Some((row, hit)) = self.extents.lookup(&self.manifest, key) else {
             return Ok(ExtentProbe::Search);
         };
-        let seg = self.row_segment(row).ok_or(ExtentError::Conflict)?;
+        let seg = self.row_segment(row).ok_or_else(|| ExtentError::Conflict)?;
         if self.dropped.contains(&seg.id) || !self.cfg.reads.contains(&seg.namespace) {
             return Ok(ExtentProbe::Search);
         }
@@ -282,14 +282,14 @@ impl<A: Allocator + Clone> Plain<A> {
             self.ask_map(row, now_ns, effects)?;
             return Ok(ExtentProbe::Map);
         };
-        if self.maps.get(map).ok_or(ExtentError::Conflict)?.seg().digest != seg.digest {
+        if self.maps.get(map).ok_or_else(|| ExtentError::Conflict)?.seg().digest != seg.digest {
             return Err(ExtentError::Conflict);
         }
         if !hit.checked {
             let Some((_, entry)) = self.probe_counted(map, &key) else {
                 return Ok(ExtentProbe::Search);
             };
-            if self.maps.get(map).ok_or(ExtentError::Conflict)?.extent_location(entry)? != hit.loc {
+            if self.maps.get(map).ok_or_else(|| ExtentError::Conflict)?.extent_location(entry)? != hit.loc {
                 return Ok(ExtentProbe::Search);
             }
             self.extents.insert(key, hit.loc, true);

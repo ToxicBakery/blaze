@@ -24,6 +24,7 @@ use core::mem::size_of;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Kind, Name};
 use blaze_hash::{DigestKey, DigestState, Map, MapOpts, fold_part};
+use blaze_id::ContentId;
 use blaze_own::brand::replace_linear;
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, BTreeMap, DropWith, LinearGuard, SharedAlloc};
@@ -104,8 +105,8 @@ impl DigestKey for NameKey {
     #[inline(always)]
     fn digest_word(&self) -> u64 {
         // A crate prefix can be shared. Mix each word before the next XOR
-        // so even identical adjacent words cannot cancel each other.
-        crate::cell_table::fold_words(u64::from(self.0.kind.wire_byte()), &self.0.subject.0)
+        // so identical adjacent words do not cancel each other.
+        crate::cell_table::fold_words32(u64::from(self.0.kind.wire_byte()), &self.0.subject.0)
     }
 }
 
@@ -191,7 +192,7 @@ impl DigestKey for CompactCell {
     #[inline(always)]
     fn digest_word(&self) -> u64 {
         let owner = fold_part(0, u64::from(self.of));
-        crate::cell_table::fold_words(owner, &self.cell.0)
+        crate::cell_table::fold_words16(owner, &self.cell.0)
     }
 }
 
@@ -1100,6 +1101,16 @@ pub trait ReaderIndex<'a> {
         Ok(())
     }
 
+    /// Batch version of [`Self::try_write`] for one `reader` across `(CellId, ContentId)` reads.
+    /// Intern `reader` once and reuse consecutive `id.of` lookups.
+    fn try_write_seen_batch(&mut self, reader: Name, reads: &[(CellId, ContentId)], reads_flag: bool) -> Result<(), ReaderIndexOverflow> {
+        self.reserve(reads.len())?;
+        for &(id, _) in reads {
+            self.try_write(id, reader, reads_flag)?;
+        }
+        Ok(())
+    }
+
     /// This request's writes of `id`'s readers into `out` (cleared first): each reader once,
     /// with its newest write, ascending by name. May sort what was written since the last
     /// question (`&mut`): the one sort a phase's writes get.
@@ -1547,6 +1558,29 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
             let key = CompactCell { of, cell: id.cell };
             let cell = self.intern_cell(key)?;
             self.append(cell, reader_id, reads)?;
+        }
+        Ok(())
+    }
+
+    fn try_write_seen_batch(&mut self, reader: Name, reads: &[(CellId, ContentId)], reads_flag: bool) -> Result<(), ReaderIndexOverflow> {
+        if reads.is_empty() {
+            return Ok(());
+        }
+        self.reserve(reads.len())?;
+        let reader_id = self.intern_name(reader)?;
+        let mut last_of: Option<(Name, u32)> = None;
+        for &(id, _) in reads {
+            let of = match last_of {
+                Some((prev_name, prev_id)) if prev_name == id.of => prev_id,
+                Some(_) | None => {
+                    let interned = self.intern_name(id.of)?;
+                    last_of = Some((id.of, interned));
+                    interned
+                }
+            };
+            let key = CompactCell { of, cell: id.cell };
+            let cell = self.intern_cell(key)?;
+            self.append(cell, reader_id, reads_flag)?;
         }
         Ok(())
     }

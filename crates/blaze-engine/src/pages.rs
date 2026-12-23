@@ -504,6 +504,19 @@ pub enum PagesError {
     Reads { page: u32, at: u32, count: u32 },
     /// An inconsistent or unrepresentable field in a page or answer directory.
     Total { page: u32, field: &'static str },
+    /// A non-owed compact row holds an observation that disagrees with the current cell at or
+    /// before the row's serial, and the cell is not owed.
+    StaleCompact {
+        page: u32,
+        row_kind: u8,
+        cell_kind: u8,
+        row_prefix: [u8; 8],
+        cell_prefix: [u8; 8],
+        seen_prefix: [u8; 8],
+        value_prefix: [u8; 8],
+        at: Gen,
+        serial: Gen,
+    },
     /// A page's start table does not delimit its entries: entry `entry`'s start is not where
     /// the one before it ends (or the table does not begin after itself or end at the page's
     /// length).
@@ -515,6 +528,17 @@ pub enum PagesError {
     BatchExhausted { last: u64 },
     Capacity { page: u32, field: &'static str, what: &'static str, len: usize, additional: usize },
     Refused { page: u32, field: &'static str, what: &'static str, size: usize, align: usize },
+}
+
+// Keep PagesError bounded so cold error types do not bloat stack frames or copies.
+const _: () = assert!(core::mem::size_of::<PagesError>() <= 88);
+
+fn prefix8(bytes: &[u8]) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    if let Some(head) = bytes.get(..8) {
+        out.copy_from_slice(head);
+    }
+    out
 }
 
 impl PagesError {
@@ -616,6 +640,23 @@ impl fmt::Display for PagesError {
             PagesError::Total { page: p, field } => {
                 page(f, *p)?;
                 write!(f, " has invalid or inconsistent {field}")
+            }
+            PagesError::StaleCompact {
+                page: p,
+                row_kind,
+                cell_kind,
+                row_prefix,
+                cell_prefix,
+                seen_prefix,
+                value_prefix,
+                at,
+                serial,
+            } => {
+                page(f, *p)?;
+                write!(
+                    f,
+                    " has invalid or inconsistent stale compact observation (row_kind={row_kind}, row={row_prefix:02x?}, cell_kind={cell_kind}, cell={cell_prefix:02x?}, seen={seen_prefix:02x?}, value={value_prefix:02x?}, at={at:?}, serial={serial:?})"
+                )
             }
             PagesError::Starts { page: p, entry } => {
                 page(f, *p)?;
@@ -1205,7 +1246,17 @@ impl PageEncodeJob<'_, '_, '_> {
                 for (id, seen) in row.reads.iter() {
                     let (value, at) = self.answer.cells.get(id).copied().unwrap_or((blaze_drive::key::ABSENT, Gen(0)));
                     if *seen != value && at <= row.serial && !self.answer.owed_cells.contains_key(id) {
-                        return Err(PagesError::Total { page: self.index, field: "stale compact observation" });
+                        return Err(PagesError::StaleCompact {
+                            page: self.index,
+                            row_kind: name.kind.wire_byte(),
+                            cell_kind: id.of.kind.wire_byte(),
+                            row_prefix: prefix8(&name.subject.0),
+                            cell_prefix: prefix8(&id.cell.0),
+                            seen_prefix: prefix8(&seen.0),
+                            value_prefix: prefix8(&value.0),
+                            at,
+                            serial: row.serial,
+                        });
                     }
                 }
             }
@@ -3055,6 +3106,15 @@ where
 }
 
 
+/// Compact refusal from `Rd::count_opt` so count checks stay in registers.
+#[derive(Clone, Copy)]
+enum RdCountErr {
+    Short,
+    Count(u32),
+}
+
+const _: () = assert!(core::mem::size_of::<Result<usize, RdCountErr>>() <= 16);
+
 /// Bytes read in order, each refusal naming its page and offset.
 struct Rd<'b> {
     bytes: &'b [u8],
@@ -3063,50 +3123,142 @@ struct Rd<'b> {
 }
 
 impl<'b> Rd<'b> {
-    fn take(&mut self, n: usize) -> Result<&'b [u8], PagesError> {
-        let short = PagesError::Short {
+    #[cold]
+    #[inline(never)]
+    fn short(&self) -> PagesError {
+        PagesError::Short {
             page: self.page,
             at: bep7::sat_u32(self.bytes.len()),
-        };
-        let end = self.at.checked_add(n).ok_or(short)?;
-        let taken = self.bytes.get(self.at..end).ok_or(short)?;
+        }
+    }
+
+    #[inline(always)]
+    fn take_opt(&mut self, n: usize) -> Option<&'b [u8]> {
+        let end = self.at.checked_add(n)?;
+        let taken = self.bytes.get(self.at..end)?;
         self.at = end;
-        Ok(taken)
+        Some(taken)
+    }
+
+    #[inline(always)]
+    fn take_list_opt(&mut self, n: usize, width: usize) -> Option<&'b [u8]> {
+        let len = n.checked_mul(width)?;
+        self.take_opt(len)
+    }
+
+    #[inline(always)]
+    fn u8_opt(&mut self) -> Option<u8> {
+        let taken = self.take_opt(1)?;
+        match taken {
+            [b0] => Some(*b0),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn u16_opt(&mut self) -> Option<u16> {
+        let taken = self.take_opt(2)?;
+        match taken {
+            [b0, b1] => Some(u16::from_le_bytes([*b0, *b1])),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn u32_opt(&mut self) -> Option<u32> {
+        let taken = self.take_opt(4)?;
+        match taken {
+            [b0, b1, b2, b3] => Some(u32::from_le_bytes([*b0, *b1, *b2, *b3])),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn u64_opt(&mut self) -> Option<u64> {
+        let taken = self.take_opt(8)?;
+        match taken {
+            [b0, b1, b2, b3, b4, b5, b6, b7] => {
+                Some(u64::from_le_bytes([*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7]))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn count_opt(&mut self, width: usize) -> Result<usize, RdCountErr> {
+        let Some(count) = self.u32_opt() else {
+            return Err(RdCountErr::Short);
+        };
+        let Ok(n) = usize::try_from(count) else {
+            return Err(RdCountErr::Count(count));
+        };
+        match n.checked_mul(width).and_then(|need| self.at.checked_add(need)) {
+            Some(end) if end <= self.bytes.len() => Ok(n),
+            Some(_) | None => Err(RdCountErr::Short),
+        }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'b [u8], PagesError> {
+        match self.take_opt(n) {
+            Some(taken) => Ok(taken),
+            None => Err(self.short()),
+        }
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], PagesError> {
+        let Some(taken) = self.take_opt(N) else {
+            return Err(self.short());
+        };
         let mut field = [0; N];
-        field.copy_from_slice(self.take(N)?);
+        field.copy_from_slice(taken);
         Ok(field)
     }
 
     fn u8(&mut self) -> Result<u8, PagesError> {
-        Ok(u8::from_le_bytes(self.array()?))
+        match self.u8_opt() {
+            Some(value) => Ok(value),
+            None => Err(self.short()),
+        }
     }
 
     fn u16(&mut self) -> Result<u16, PagesError> {
-        Ok(u16::from_le_bytes(self.array()?))
+        match self.u16_opt() {
+            Some(value) => Ok(value),
+            None => Err(self.short()),
+        }
     }
 
     fn u32(&mut self) -> Result<u32, PagesError> {
-        Ok(u32::from_le_bytes(self.array()?))
+        match self.u32_opt() {
+            Some(value) => Ok(value),
+            None => Err(self.short()),
+        }
     }
 
     fn u64(&mut self) -> Result<u64, PagesError> {
-        Ok(u64::from_le_bytes(self.array()?))
+        match self.u64_opt() {
+            Some(value) => Ok(value),
+            None => Err(self.short()),
+        }
     }
 
     fn id(&mut self) -> Result<ContentId, PagesError> {
         Ok(ContentId(self.array()?))
     }
 
+    #[cold]
+    #[inline(never)]
     fn tag(&self, byte: u8) -> PagesError {
         PagesError::Tag { page: self.page, at: bep7::sat_u32(self.at.saturating_sub(1)), byte }
     }
 
     fn name(&mut self) -> Result<Name, PagesError> {
-        let byte = self.u8()?;
-        let kind = Kind::from_wire_byte(byte).ok_or(self.tag(byte))?;
+        let Some(byte) = self.u8_opt() else {
+            return Err(self.short());
+        };
+        let Some(kind) = Kind::from_wire_byte(byte) else {
+            return Err(self.tag(byte));
+        };
         Ok(Name::new(kind, self.id()?))
     }
 
@@ -3119,18 +3271,24 @@ impl<'b> Rd<'b> {
     }
 
     fn phase(&mut self) -> Result<Phase, PagesError> {
-        let byte = self.u8()?;
-        let stage = *Stage::ALL.get(usize::from(byte)).ok_or(self.tag(byte))?;
-        Ok(Phase::new(stage, self.u16()?))
+        let Some(byte) = self.u8_opt() else {
+            return Err(self.short());
+        };
+        let Some(&stage) = Stage::ALL.get(usize::from(byte)) else {
+            return Err(self.tag(byte));
+        };
+        let Some(wave) = self.u16_opt() else {
+            return Err(self.short());
+        };
+        Ok(Phase::new(stage, wave))
     }
 
     /// A count of entries of `width` bytes each that the page still holds.
     fn count(&mut self, width: usize) -> Result<usize, PagesError> {
-        let count = self.u32()?;
-        let n = PagesError::wire_index(self.page, count)?;
-        match n.checked_mul(width).and_then(|need| self.at.checked_add(need)) {
-            Some(end) if end <= self.bytes.len() => Ok(n),
-            Some(_) | None => Err(PagesError::Short { page: self.page, at: bep7::sat_u32(self.bytes.len()) }),
+        match self.count_opt(width) {
+            Ok(n) => Ok(n),
+            Err(RdCountErr::Short) => Err(self.short()),
+            Err(RdCountErr::Count(count)) => Err(PagesError::Count { page: self.page, count }),
         }
     }
 }

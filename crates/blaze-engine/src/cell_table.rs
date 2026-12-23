@@ -27,13 +27,43 @@ pub(crate) fn fold_words(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Fold two little-endian words of a 16-byte selector.
+#[inline(always)]
+pub(crate) fn fold_words16(hash: u64, bytes: &[u8; 16]) -> u64 {
+    let [a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7] = *bytes;
+    let h1 = blaze_hash::fold_part(hash, u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]));
+    blaze_hash::fold_part(h1, u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
+}
+
+/// Fold four little-endian words of a 32-byte subject digest.
+#[inline(always)]
+pub(crate) fn fold_words32(hash: u64, bytes: &[u8; 32]) -> u64 {
+    let [
+        a0, a1, a2, a3, a4, a5, a6, a7,
+        b0, b1, b2, b3, b4, b5, b6, b7,
+        c0, c1, c2, c3, c4, c5, c6, c7,
+        d0, d1, d2, d3, d4, d5, d6, d7,
+    ] = *bytes;
+    let h1 = blaze_hash::fold_part(hash, u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]));
+    let h2 = blaze_hash::fold_part(h1, u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]));
+    let h3 = blaze_hash::fold_part(h2, u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7]));
+    blaze_hash::fold_part(h3, u64::from_le_bytes([d0, d1, d2, d3, d4, d5, d6, d7]))
+}
+
 // Selectors and item keys may share prefixes. Mix all remaining words before
-// XORing the first subject word so suffix-only differences reach the bucket.
+// XOR with the first subject word so suffix differences reach the bucket.
+#[inline(always)]
 fn tag(id: &CellId) -> u64 {
-    let subject = &id.of.subject.0;
-    let [_, _, _, _, _, _, _, _, suffix @ ..] = subject;
-    let hash = fold_words(0, suffix);
-    blaze_hash::digest_word(subject) ^ fold_words(hash, &id.cell.0)
+    let [
+        a0, a1, a2, a3, a4, a5, a6, a7,
+        b0, b1, b2, b3, b4, b5, b6, b7,
+        c0, c1, c2, c3, c4, c5, c6, c7,
+        d0, d1, d2, d3, d4, d5, d6, d7,
+    ] = id.of.subject.0;
+    let h1 = blaze_hash::fold_part(0, u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]));
+    let h2 = blaze_hash::fold_part(h1, u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7]));
+    let hash = blaze_hash::fold_part(h2, u64::from_le_bytes([d0, d1, d2, d3, d4, d5, d6, d7]));
+    u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]) ^ fold_words16(hash, &id.cell.0)
 }
 
 // Equal tags, selectors and subject[8..] imply equal subject[0..8] by cancellation.
@@ -44,11 +74,18 @@ fn same_remainder(a: &CellId, b: &CellId) -> bool {
 
 #[inline(always)]
 fn home(tag: u64, mask: usize) -> usize {
-    let mut low = [0; core::mem::size_of::<usize>()];
-    for (dst, src) in low.iter_mut().zip(tag.to_le_bytes()) {
-        *dst = src;
+    #[cfg(target_pointer_width = "64")]
+    {
+        usize::from_le_bytes(tag.to_le_bytes()) & mask
     }
-    usize::from_le_bytes(low) & mask
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        let mut low = [0; core::mem::size_of::<usize>()];
+        for (dst, src) in low.iter_mut().zip(tag.to_le_bytes()) {
+            *dst = src;
+        }
+        usize::from_le_bytes(low) & mask
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +198,37 @@ impl<'a, V> CellTable<'a, V> {
 
     fn next_size(&self) -> usize {
         self.slots.len().saturating_mul(2).max(2)
+    }
+
+    /// Reserve space for `additional` new cells so bulk merges avoid repeated rehashes.
+    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let target = self.len().checked_add(additional).ok_or(AllocFailure::CapacityOverflow {
+            what: "cell table rows",
+            len: self.len(),
+            additional,
+        })?;
+        let min_slots = target
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or(AllocFailure::CapacityOverflow {
+                what: "cell table slots",
+                len: self.slots.len(),
+                additional,
+            })?;
+        with alloc = self.alloc.local() {
+            self.rows.try_reserve(additional)?;
+            if self.order.len() == self.len() {
+                self.order.try_reserve(additional)?;
+            }
+            if min_slots > self.slots.len() {
+                let slots = Vec::try_from_elem(Slot::EMPTY, min_slots)?;
+                self.replace_slots(slots);
+            }
+        }
+        Ok(())
     }
 
     /// Preflight all growing columns before publishing the row. A replacement

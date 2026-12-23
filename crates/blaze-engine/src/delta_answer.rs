@@ -1521,8 +1521,10 @@ impl<'b, L: LastAnswer<Task = Name, Cell = CellId>> DeltaAnswerView<'b, L> {
 }
 
 impl<'a, L: LastAnswer<Task = Name, Cell = CellId>> DropWith<Alloc<'a>> for DeltaAnswerView<'_, L> {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { index, by_file, .. } = self;
+        let Self { base, deltas, index, invalid, by_file } = self;
+        let _ = (base, deltas, invalid);
         by_file.drop_with(alloc);
         index.drop_with(alloc);
     }

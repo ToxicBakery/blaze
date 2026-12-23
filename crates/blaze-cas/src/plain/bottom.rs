@@ -1235,9 +1235,22 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         // A mapped extent is immutable even across shrink and regrowth.
         let capacity = if need <= run.cap { run.cap } else { need.max(run.cap.saturating_mul(2)) };
         let minimum = len.max(need);
-        let allocation = match self.alloc(&file, capacity) {
-            Err(BottomError::Full { .. }) if capacity > minimum => self.alloc(&file, minimum),
-            result => result,
+        let allocation = if capacity > minimum {
+            match self.alloc(&file, capacity) {
+                Ok(run) => Ok(run),
+                Err(BottomError::Full { device: _, file: _, bytes: _ }) => self.alloc(&file, minimum),
+                Err(err @ (
+                    BottomError::Held { .. }
+                    | BottomError::NoHead { .. }
+                    | BottomError::Short { .. }
+                    | BottomError::TableFull { .. }
+                    | BottomError::Files { .. }
+                    | BottomError::Inner { .. }
+                    | BottomError::Stalled { .. }
+                )) => Err(err),
+            }
+        } else {
+            self.alloc(&file, capacity)
         };
         match allocation {
             Ok(to) => {

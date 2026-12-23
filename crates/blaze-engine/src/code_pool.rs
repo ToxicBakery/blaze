@@ -37,7 +37,7 @@
 use blaze_drive::table::{Hashed, Table, TableError};
 pub use blaze_drive::Key as CodeKey;
 use blaze_id::ContentId;
-use blaze_own::{Alloc, AllocFailure, SharedAlloc, VecDeque, cap::Vec as CapVec};
+use blaze_own::{Alloc, AllocFailure, DropWith, SharedAlloc, VecDeque, cap::Vec as CapVec};
 
 use crate::{SMap, SSet};
 
@@ -467,7 +467,11 @@ impl<'a> CodePool<'a> {
         {
             return Err(Error::InvalidRow(id));
         }
-        self.rows.truncate(id);
+        let Some(row) = self.rows.pop() else {
+            return Err(Error::InvalidRow(id));
+        };
+        let Row { direct, .. } = row;
+        direct.drop_with(self.opts.alloc.local());
         Ok(())
     }
 

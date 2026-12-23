@@ -72,8 +72,8 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             seal_segment_parts(ns, spec, &mut head, payload, footer)?
         };
         let mut seg = Segment::of(&desc, total);
-        seg.temperature = format::temperature(&tail).ok_or(ExtentError::CorruptEnvelope)?;
-        self.check_record(&seg, key, head.get(HEADER..).ok_or(ExtentError::CorruptEnvelope)?, data)?;
+        seg.temperature = format::temperature(&tail).ok_or_else(|| ExtentError::CorruptEnvelope)?;
+        self.check_record(&seg, key, head.get(HEADER..).ok_or_else(|| ExtentError::CorruptEnvelope)?, data)?;
         self.write_pair(temp, [(0, head), (second.widen_to::<u64>(), tail)], || ())?;
         Ok((key, seg))
     }
@@ -173,12 +173,12 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             return Err(ExtentError::CorruptEnvelope);
         }
         let range = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, len).ok_or_else(|| ExtentError::LengthOverflow)?;
-        fill(bytes.get_mut(range.clone()).ok_or(ExtentError::CorruptEnvelope)?)?;
+        fill(bytes.get_mut(range.clone()).ok_or_else(|| ExtentError::CorruptEnvelope)?)?;
         let (key, described) = seal_segment_in_place(ns, spec, bytes)?;
         let mut seg = Segment::of(&described, len);
-        seg.temperature = format::temperature(bytes).ok_or(ExtentError::CorruptEnvelope)?;
-        let prefix = bytes.get(HEADER..range.start).ok_or(ExtentError::CorruptEnvelope)?;
-        let payload = bytes.get(range).ok_or(ExtentError::CorruptEnvelope)?;
+        seg.temperature = format::temperature(bytes).ok_or_else(|| ExtentError::CorruptEnvelope)?;
+        let prefix = bytes.get(HEADER..range.start).ok_or_else(|| ExtentError::CorruptEnvelope)?;
+        let payload = bytes.get(range).ok_or_else(|| ExtentError::CorruptEnvelope)?;
         self.check_record(&seg, key, prefix, payload)?;
         drop(map);
         Ok((key, seg))
@@ -195,7 +195,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 Probe::Hit(found) => {
                     let held = self.core.got(found);
                     // A merged record may include exactly one alignment pad.
-                    let len = prefix.len().checked_add(payload.len()).ok_or(ExtentError::LengthOverflow)?;
+                    let len = prefix.len().checked_add(payload.len()).ok_or_else(|| ExtentError::LengthOverflow)?;
                     let padded = record_len(payload.len().widen_to::<u64>(), true).map(|n| n.widen_to::<usize>());
                     if held.tag != EXTENT_TAG || self.core.placed(found).is_none()
                         || (held.bytes.len() != len && Some(held.bytes.len()) != padded)

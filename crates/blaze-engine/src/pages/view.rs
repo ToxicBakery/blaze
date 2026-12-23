@@ -23,8 +23,8 @@ use super::changes::wire_reserve;
 use super::{
     Alloc, CAUSES, CELL, CELLS, CELL_ID, CapVec, Cause, Cell, CellId, ContentId, DEFINE, FAILED, FILES,
     FILE_MEMBER, Gen, ID, INDEXED, INLINE, Kept, Key, Kind, MOST_BITS, NAME, Name, OWED_CELLS, OWED_TASKS,
-    PAGE_MAGIC, PagesError, Planned, READ, READERS, RECORDS, ROWS, Rd, Row, SECTIONS, SECTION_NAMES, SVec,
-    Sealed, SharedAlloc, content_page_of, readers_page_of,
+    PAGE_MAGIC, PagesError, Planned, READ, READERS, RECORDS, ROWS, Rd, RdCountErr, Row, SECTIONS,
+    SECTION_NAMES, SVec, Sealed, SharedAlloc, Stage, content_page_of, readers_page_of,
 };
 use crate::RowFacts;
 use crate::overlay::{CellDelta, ModBloom};
@@ -1005,18 +1005,20 @@ impl<'b> StoredRow<'b> {
 }
 
 fn list<'b>(r: &mut Rd<'b>, n: usize, width: usize) -> Result<&'b [u8], PagesError> {
-    let len = n.checked_mul(width).ok_or(PagesError::Short {
-        page: r.page,
-        at: u32::try_from(r.at).unwrap_or(u32::MAX),
-    })?;
-    r.take(len)
+    let Some(taken) = r.take_list_opt(n, width) else {
+        let err_at = if n.checked_mul(width).is_none() { r.at } else { r.bytes.len() };
+        return Err(PagesError::Short { page: r.page, at: bep7::sat_u32(err_at) });
+    };
+    Ok(taken)
 }
 
 fn read_bloom_runs<'b>(r: &mut Rd<'b>, flags: u8, observations: usize) -> Result<&'b [u8], PagesError> {
     if flags & HAS_BLOOMS == 0 {
         return Ok(&[]);
     }
-    let count = r.u16()?;
+    let Some(count) = r.u16_opt() else {
+        return Err(r.short());
+    };
     if count == 0 || usize::from(count) > observations {
         return Err(PagesError::Count { page: r.page, count: u32::from(count) });
     }
@@ -1108,6 +1110,157 @@ pub(super) fn check_row(row: &StoredRow<'_>, page: u32, start: usize) -> Result<
     Ok(())
 }
 
+const UNSORTED_NAMES_DICT: u8 = 8;
+const UNSORTED_CELLS_DICT: u8 = 9;
+const UNSORTED_IDS_DICT: u8 = 10;
+
+/// Compact page-validation error that stays in registers on the hot path.
+#[derive(Clone, Copy)]
+enum ValidateErr {
+    Magic,
+    Short { at: u32 },
+    Trailing { at: u32 },
+    Tag { at: u32, byte: u8 },
+    Unsorted { section: u8, at: u32 },
+    Count { count: u32 },
+    Reads { at: u32, count: u32 },
+}
+
+// Keep hot validation results inside two registers so valid pages copy zero error payloads.
+const _: () = assert!(core::mem::size_of::<ValidateErr>() <= 12);
+const _: () = assert!(core::mem::size_of::<Result<(), ValidateErr>>() <= 16);
+
+impl ValidateErr {
+    #[cold]
+    #[inline(never)]
+    fn into_pages_error(self, page: u32) -> PagesError {
+        match self {
+            Self::Magic => PagesError::Magic { page },
+            Self::Short { at } => PagesError::Short { page, at },
+            Self::Trailing { at } => PagesError::Trailing { page, at },
+            Self::Tag { at, byte } => PagesError::Tag { page, at, byte },
+            Self::Unsorted { section, at } => {
+                let name = match section {
+                    UNSORTED_NAMES_DICT => "names dictionary",
+                    UNSORTED_CELLS_DICT => "cells dictionary",
+                    UNSORTED_IDS_DICT => "ids dictionary",
+                    idx => SECTION_NAMES.get(usize::from(idx)).copied().unwrap_or(""),
+                };
+                PagesError::Unsorted { page, section: name, at }
+            }
+            Self::Count { count } => PagesError::Count { page, count },
+            Self::Reads { at, count } => PagesError::Reads { page, at, count },
+        }
+    }
+}
+
+#[inline(always)]
+fn validate_idx(idx: u32, limit: usize) -> Result<(), ValidateErr> {
+    if bep7::sat_usize(idx) >= limit {
+        return Err(ValidateErr::Count { count: idx });
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn validate_phase(r: &mut Rd<'_>) -> Result<(), ValidateErr> {
+    let Some(byte) = r.u8_opt() else {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    };
+    if usize::from(byte) >= Stage::ALL.len() {
+        return Err(ValidateErr::Tag { at: bep7::sat_u32(r.at.saturating_sub(1)), byte });
+    }
+    if r.u16_opt().is_none() {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn validate_name_or_task(
+    raw: u32,
+    dicts: PageDicts<'_>,
+    tasks: Option<&TaskTable<'_>>,
+) -> Result<(), ValidateErr> {
+    match tasks {
+        Some(t) => {
+            if t.raw_name_of(TaskId(raw)).is_none() {
+                return Err(ValidateErr::Count { count: raw });
+            }
+            Ok(())
+        }
+        None => {
+            validate_idx(raw, dicts.names_count())?;
+            let Some(at) = bep7::sat_usize(raw).checked_mul(NAME) else {
+                return Err(ValidateErr::Count { count: raw });
+            };
+            let Some(entry) = dicts.names.get(at..at.saturating_add(NAME)) else {
+                return Err(ValidateErr::Short { at: bep7::sat_u32(dicts.names.len()) });
+            };
+            let Some(&byte) = entry.first() else {
+                return Err(ValidateErr::Short { at: bep7::sat_u32(dicts.names.len()) });
+            };
+            if Kind::from_wire_byte(byte).is_none() {
+                return Err(ValidateErr::Tag { at: bep7::sat_u32(at), byte });
+            }
+            Ok(())
+        }
+    }
+}
+
+#[inline(always)]
+fn validate_cell_ref(
+    raw: u32,
+    dicts: PageDicts<'_>,
+    global_delta: bool,
+    tasks: Option<&TaskTable<'_>>,
+) -> Result<(), ValidateErr> {
+    if global_delta {
+        let Some(t) = tasks else {
+            return Err(ValidateErr::Magic);
+        };
+        if t.raw_cell_id_of(CellNo(raw)).is_none() {
+            return Err(ValidateErr::Count { count: raw });
+        }
+        Ok(())
+    } else {
+        validate_idx(raw, dicts.cells_count())?;
+        let (owner, _) = dicts.cell_of_idx(raw);
+        validate_name_or_task(owner, dicts, None)
+    }
+}
+
+fn validate_bloom_runs(
+    r: &mut Rd<'_>,
+    flags: u8,
+    observations: usize,
+    unsorted_at: u32,
+) -> Result<(), ValidateErr> {
+    if flags & HAS_BLOOMS == 0 {
+        return Ok(());
+    }
+    let Some(count) = r.u16_opt() else {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    };
+    let count_usize = usize::from(count);
+    if count == 0 || count_usize > observations {
+        return Err(ValidateErr::Count { count: u32::from(count) });
+    }
+    let Some(bloom_runs) = r.take_list_opt(count_usize, BLOOM_RUN_V7) else {
+        let err_at = if count_usize.checked_mul(BLOOM_RUN_V7).is_none() { r.at } else { r.bytes.len() };
+        return Err(ValidateErr::Short { at: bep7::sat_u32(err_at) });
+    };
+    let mut prev_bloom: Option<u16> = None;
+    for chunk in bloom_runs.chunks_exact(BLOOM_RUN_V7) {
+        let read_idx = u16_le(chunk);
+        if usize::from(read_idx) >= observations || prev_bloom.map_or(false, |last| last >= read_idx) {
+            return Err(ValidateErr::Unsorted { section: 0, at: unsorted_at });
+        }
+        prev_bloom = Some(read_idx);
+    }
+    Ok(())
+}
+
 fn check_idx(idx: u32, limit: usize, page: u32) -> Result<u32, PagesError> {
     let idx_usize = usize::try_from(idx).unwrap_or(usize::MAX);
     if idx_usize >= limit {
@@ -1158,36 +1311,41 @@ fn check_definitions(
     row_name_or_id: u32,
     global_delta: bool,
     definitions: usize,
-) -> Result<(), PagesError> {
-    let page = r.page;
+) -> Result<(), ValidateErr> {
     let at = bep7::sat_u32(r.at);
-    let unsorted = || PagesError::Unsorted { page, section: "rows", at };
     let n_ids = dicts.ids_count();
     if global_delta {
-        let defines = list(r, definitions, DEFINE_V8_COMPACT)?;
+        let Some(defines) = r.take_list_opt(definitions, DEFINE_V8_COMPACT) else {
+            let err_at = if definitions.checked_mul(DEFINE_V8_COMPACT).is_none() { r.at } else { r.bytes.len() };
+            return Err(ValidateErr::Short { at: bep7::sat_u32(err_at) });
+        };
         let mut prev_cell: Option<&[u8]> = None;
         for chunk in defines.chunks_exact(DEFINE_V8_COMPACT) {
             let cell_slice = chunk.get(..CELL).unwrap_or(&[]);
-            let _dig_idx = check_idx(word(chunk.get(CELL..).unwrap_or(&[])), n_ids, page)?;
+            validate_idx(word(chunk.get(CELL..).unwrap_or(&[])), n_ids)?;
             if prev_cell.map_or(false, |last| last >= cell_slice) {
-                return Err(unsorted());
+                return Err(ValidateErr::Unsorted { section: 0, at });
             }
             prev_cell = Some(cell_slice);
         }
         return Ok(());
     }
     let n_cells = dicts.cells_count();
-    let defines = list(r, definitions, DEFINE_V7)?;
+    let Some(defines) = r.take_list_opt(definitions, DEFINE_V7) else {
+        let err_at = if definitions.checked_mul(DEFINE_V7).is_none() { r.at } else { r.bytes.len() };
+        return Err(ValidateErr::Short { at: bep7::sat_u32(err_at) });
+    };
     let mut prev_def: Option<(u32, Cell)> = None;
     for chunk in defines.chunks_exact(DEFINE_V7) {
-        let cell_idx = check_idx(word(chunk), n_cells, page)?;
-        let _dig_idx = check_idx(word(chunk.get(IDX..).unwrap_or(&[])), n_ids, page)?;
+        let cell_idx = word(chunk);
+        validate_idx(cell_idx, n_cells)?;
+        validate_idx(word(chunk.get(IDX..).unwrap_or(&[])), n_ids)?;
         let (definer_idx, cell) = dicts.cell_of_idx(cell_idx);
         if definer_idx != row_name_or_id {
-            return Err(PagesError::Magic { page });
+            return Err(ValidateErr::Magic);
         }
         if prev_def.map_or(false, |(idx, selector)| idx >= cell_idx || selector >= cell) {
-            return Err(unsorted());
+            return Err(ValidateErr::Unsorted { section: 0, at });
         }
         prev_def = Some((cell_idx, cell));
     }
@@ -1201,85 +1359,101 @@ fn read_row_v7<'b>(
     page_flags: u8,
     tasks: Option<&TaskTable<'_>>,
     start: usize,
-) -> Result<(), PagesError> {
-    let page = r.page;
-    let start_u32 = u32::try_from(start).unwrap_or(u32::MAX);
+) -> Result<(), ValidateErr> {
+    let start_u32 = bep7::sat_u32(start);
     let global_delta = (page_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
     let gen_reads = (page_flags & PAGE_FLAG_GEN_READS) != 0;
     let n_ids = dicts.ids_count();
-    let _key_idx = check_idx(r.u32()?, n_ids, page)?;
-    let _phase = r.phase()?;
-    let file_raw = r.u32()?;
-    let _ = check_name_or_task(file_raw, dicts, tasks, page)?;
-    let _source_idx = check_idx(r.u32()?, n_ids, page)?;
-    let _out_idx = check_idx(r.u32()?, n_ids, page)?;
-    let _serial = r.u64()?;
-    let _findings = r.u32()?;
-    let flags = r.u8()?;
+    let Some(key_idx) = r.u32_opt() else {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    };
+    validate_idx(key_idx, n_ids)?;
+    validate_phase(r)?;
+    let Some(file_raw) = r.u32_opt() else {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    };
+    validate_name_or_task(file_raw, dicts, tasks)?;
+    let Some(source_idx) = r.u32_opt() else {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    };
+    validate_idx(source_idx, n_ids)?;
+    let Some(out_idx) = r.u32_opt() else {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    };
+    validate_idx(out_idx, n_ids)?;
+    if r.u64_opt().is_none() || r.u32_opt().is_none() {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    }
+    let Some(flags) = r.u8_opt() else {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    };
     if flags & !(INLINE | FAILED | INDEXED | HAS_BLOOMS) != 0 {
-        return Err(r.tag(flags));
+        return Err(ValidateErr::Tag { at: bep7::sat_u32(r.at.saturating_sub(1)), byte: flags });
     }
     if (gen_reads || global_delta) && (flags & INDEXED) != 0 {
-        return Err(r.tag(flags));
+        return Err(ValidateErr::Tag { at: bep7::sat_u32(r.at.saturating_sub(1)), byte: flags });
     }
-    let definitions = usize::try_from(r.u32()?).unwrap_or(usize::MAX);
-    let observations = usize::try_from(r.u32()?).unwrap_or(usize::MAX);
+    let Some(definitions_raw) = r.u32_opt() else {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    };
+    let Some(observations_raw) = r.u32_opt() else {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    };
+    let definitions = bep7::sat_usize(definitions_raw);
+    let observations = bep7::sat_usize(observations_raw);
     if observations > crate::READS_CAP {
-        return Err(PagesError::Reads {
-            page,
-            at: u32::try_from(r.at).unwrap_or(u32::MAX),
-            count: u32::try_from(observations).unwrap_or(u32::MAX),
+        return Err(ValidateErr::Reads {
+            at: bep7::sat_u32(r.at),
+            count: bep7::sat_u32(observations),
         });
     }
-    let unsorted = || PagesError::Unsorted {
-        page,
-        section: SECTION_NAMES.get(ROWS).copied().unwrap_or("rows"),
-        at: start_u32,
-    };
 
     check_definitions(r, dicts, row_name_or_id, global_delta, definitions)?;
     if global_delta {
-        let reads_byte_len = bep7::sat_usize(r.u32()?);
+        let Some(reads_len_raw) = r.u32_opt() else {
+            return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+        };
+        let reads_byte_len = bep7::sat_usize(reads_len_raw);
         let reads_start_at = r.at;
-        let mut vbytes = r.take(reads_byte_len)?;
+        let Some(mut vbytes) = r.take_opt(reads_byte_len) else {
+            return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+        };
         let mut prev_cno: Option<u32> = None;
         for _ in 0..observations {
-            let delta = bep7::decode_varint(&mut vbytes).ok_or(PagesError::Short {
-                page,
-                at: bep7::sat_u32(r.at),
-            })?;
+            let Some(delta) = bep7::decode_varint(&mut vbytes) else {
+                return Err(ValidateErr::Short { at: bep7::sat_u32(r.at) });
+            };
             let cno = match prev_cno {
                 None => delta,
-                Some(p) => p
-                    .checked_add(1)
-                    .and_then(|v| v.checked_add(delta))
-                    .ok_or_else(unsorted)?,
+                Some(p) => {
+                    let Some(next) = p.checked_add(1).and_then(|v| v.checked_add(delta)) else {
+                        return Err(ValidateErr::Unsorted { section: 0, at: start_u32 });
+                    };
+                    next
+                }
             };
-            let _ = check_cell_ref(cno, dicts, true, tasks, page)?;
+            validate_cell_ref(cno, dicts, true, tasks)?;
             prev_cno = Some(cno);
         }
         if !vbytes.is_empty() {
-            return Err(PagesError::Trailing {
-                page,
+            return Err(ValidateErr::Trailing {
                 at: bep7::sat_u32(reads_start_at.saturating_add(reads_byte_len.saturating_sub(vbytes.len()))),
             });
         }
-        let bloom_runs = read_bloom_runs(r, flags, observations)?;
-        let mut prev_bloom: Option<u16> = None;
-        for chunk in bloom_runs.chunks_exact(BLOOM_RUN_V7) {
-            let read_idx = u16_le(chunk);
-            if usize::from(read_idx) >= observations || prev_bloom.map_or(false, |last| last >= read_idx) {
-                return Err(unsorted());
-            }
-            prev_bloom = Some(read_idx);
-        }
-        return Ok(());
+        return validate_bloom_runs(r, flags, observations, start_u32);
     }
 
     let read_stride = if gen_reads { READ_V7_GEN } else { READ_V7_FULL };
-    let reads = list(r, observations, read_stride)?;
-    let by_cell = list(r, if !gen_reads && (flags & INDEXED) != 0 { observations } else { 0 }, IDX)?;
-    let bloom_runs = read_bloom_runs(r, flags, observations)?;
+    let Some(reads) = r.take_list_opt(observations, read_stride) else {
+        let err_at = if observations.checked_mul(read_stride).is_none() { r.at } else { r.bytes.len() };
+        return Err(ValidateErr::Short { at: bep7::sat_u32(err_at) });
+    };
+    let by_cell_len = if !gen_reads && (flags & INDEXED) != 0 { observations } else { 0 };
+    let Some(by_cell) = r.take_list_opt(by_cell_len, IDX) else {
+        let err_at = if by_cell_len.checked_mul(IDX).is_none() { r.at } else { r.bytes.len() };
+        return Err(ValidateErr::Short { at: bep7::sat_u32(err_at) });
+    };
+    validate_bloom_runs(r, flags, observations, start_u32)?;
 
     let mut prev_read: Option<(u32, CellId)> = None;
     for at in 0..observations {
@@ -1289,30 +1463,60 @@ fn read_row_v7<'b>(
             usize::try_from(word(by_cell.get(at.saturating_mul(IDX)..).unwrap_or(&[]))).unwrap_or(usize::MAX)
         };
         if pos >= observations {
-            return Err(unsorted());
+            return Err(ValidateErr::Unsorted { section: 0, at: start_u32 });
         }
-        let off = pos.checked_mul(read_stride).ok_or_else(unsorted)?;
-        let chunk = reads.get(off..).and_then(|b| b.get(..read_stride)).ok_or_else(unsorted)?;
+        let Some(off) = pos.checked_mul(read_stride) else {
+            return Err(ValidateErr::Unsorted { section: 0, at: start_u32 });
+        };
+        let Some(chunk) = reads.get(off..).and_then(|b| b.get(..read_stride)) else {
+            return Err(ValidateErr::Unsorted { section: 0, at: start_u32 });
+        };
         let cell_idx = word(chunk);
-        let cid = check_cell_ref(cell_idx, dicts, false, None, page)?;
+        validate_cell_ref(cell_idx, dicts, false, None)?;
         if !gen_reads {
-            let _dig_idx = check_idx(word(chunk.get(IDX..).unwrap_or(&[])), n_ids, page)?;
+            validate_idx(word(chunk.get(IDX..).unwrap_or(&[])), n_ids)?;
         }
+        let Some(cid) = dicts.cell_id(cell_idx) else {
+            return Err(ValidateErr::Count { count: cell_idx });
+        };
         if prev_read.map_or(false, |(idx, id)| idx >= cell_idx || id >= cid) {
-            return Err(unsorted());
+            return Err(ValidateErr::Unsorted { section: 0, at: start_u32 });
         }
         prev_read = Some((cell_idx, cid));
     }
-
-    let mut prev_bloom: Option<u16> = None;
-    for chunk in bloom_runs.chunks_exact(BLOOM_RUN_V7) {
-        let read_idx = u16_le(chunk);
-        if usize::from(read_idx) >= observations || prev_bloom.map_or(false, |last| last >= read_idx) {
-            return Err(unsorted());
-        }
-        prev_bloom = Some(read_idx);
-    }
     Ok(())
+}
+
+fn validate_cause_v7(
+    r: &mut Rd<'_>,
+    dicts: PageDicts<'_>,
+    global_delta: bool,
+    tasks: Option<&TaskTable<'_>>,
+) -> Result<(), ValidateErr> {
+    if r.u64_opt().is_none() {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    }
+    let Some(tag) = r.u8_opt() else {
+        return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+    };
+    match tag {
+        0 | 1 | 3 | 4 => Ok(()),
+        2 => {
+            let Some(cell_raw) = r.u32_opt() else {
+                return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+            };
+            let Some(was_idx) = r.u32_opt() else {
+                return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+            };
+            let Some(now_idx) = r.u32_opt() else {
+                return Err(ValidateErr::Short { at: bep7::sat_u32(r.bytes.len()) });
+            };
+            validate_idx(was_idx, dicts.ids_count())?;
+            validate_idx(now_idx, dicts.ids_count())?;
+            validate_cell_ref(cell_raw, dicts, global_delta, tasks)
+        }
+        _ => Err(ValidateErr::Tag { at: bep7::sat_u32(r.at.saturating_sub(1)), byte: tag }),
+    }
 }
 
 fn read_cause_v7(
@@ -1321,16 +1525,28 @@ fn read_cause_v7(
     global_delta: bool,
     tasks: Option<&TaskTable<'_>>,
 ) -> Result<(Gen, Cause), PagesError> {
-    let serial = Gen(r.u64()?);
-    let tag = r.u8()?;
-    let bad_tag = r.tag(tag);
+    let Some(serial_raw) = r.u64_opt() else {
+        return Err(r.short());
+    };
+    let serial = Gen(serial_raw);
+    let Some(tag) = r.u8_opt() else {
+        return Err(r.short());
+    };
     let cause = match tag {
         0 => Cause::New,
         1 => Cause::KeyMoved,
         2 => {
-            let cell_raw = r.u32()?;
-            let was_idx = check_idx(r.u32()?, dicts.ids_count(), r.page)?;
-            let now_idx = check_idx(r.u32()?, dicts.ids_count(), r.page)?;
+            let Some(cell_raw) = r.u32_opt() else {
+                return Err(r.short());
+            };
+            let Some(was_idx) = r.u32_opt() else {
+                return Err(r.short());
+            };
+            let Some(now_idx) = r.u32_opt() else {
+                return Err(r.short());
+            };
+            check_idx(was_idx, dicts.ids_count(), r.page)?;
+            check_idx(now_idx, dicts.ids_count(), r.page)?;
             let read = check_cell_ref(cell_raw, dicts, global_delta, tasks, r.page)?;
             Cause::ReadMoved {
                 read,
@@ -1340,7 +1556,7 @@ fn read_cause_v7(
         }
         3 => Cause::Owed,
         4 => Cause::Inline,
-        _ => return Err(bad_tag),
+        _ => return Err(r.tag(tag)),
     };
     Ok((serial, cause))
 }
@@ -1415,12 +1631,17 @@ impl<'b> VerifiedPage<'b> {
         usize::try_from(word(self.bytes.get(off..off.saturating_add(IDX)).unwrap_or(&[]))).unwrap_or(0)
     }
 
+    #[inline(always)]
+    fn start_raw(&self, j: usize) -> Option<u32> {
+        let off = j.checked_mul(IDX).and_then(|n| HEAD_V7.checked_add(n))?;
+        let mut r = Rd { bytes: self.bytes, at: off, page: self.page };
+        r.u32_opt()
+    }
+
     fn try_start(&self, j: usize) -> Result<usize, PagesError> {
-        let off = j
-            .checked_mul(IDX)
-            .and_then(|n| HEAD_V7.checked_add(n))
-            .ok_or(PagesError::Short { page: self.page, at: bep7::sat_u32(self.bytes.len()) })?;
-        let raw = Rd { bytes: self.bytes, at: off, page: self.page }.u32()?;
+        let Some(raw) = self.start_raw(j) else {
+            return Err(PagesError::Short { page: self.page, at: bep7::sat_u32(self.bytes.len()) });
+        };
         PagesError::wire_index(self.page, raw)
     }
 
@@ -1428,19 +1649,6 @@ impl<'b> VerifiedPage<'b> {
         let from = self.start(j);
         let to = self.start(j.saturating_add(1));
         self.bytes.get(from..to).unwrap_or(&[])
-    }
-
-    fn try_entry(&self, j: usize) -> Result<&'b [u8], PagesError> {
-        let body = self.try_start(0)?;
-        let from = self.try_start(j)?;
-        let next = j.checked_add(1).ok_or(PagesError::Starts { page: self.page, entry: bep7::sat_u32(j) })?;
-        let to = self.try_start(next)?;
-        if from < body || from > to || to > self.bytes.len() {
-            return Err(PagesError::Starts { page: self.page, entry: bep7::sat_u32(j) });
-        }
-        self.bytes
-            .get(from..to)
-            .ok_or(PagesError::Short { page: self.page, at: bep7::sat_u32(self.bytes.len()) })
     }
 
     pub(super) fn entry_key(&self, section: usize, entry: &[u8]) -> Option<CellId> {
@@ -1658,56 +1866,77 @@ impl<'b> VerifiedPage<'b> {
     fn open_head(sealed: Sealed<'b>, page: u32, bits: u8) -> Result<Self, PagesError> {
         let bytes = sealed.bytes();
         let mut r = Rd { bytes, at: 0, page };
-        if r.take(4)? != PAGE_MAGIC || r.u8()? != bits || r.u32()? != page {
+        let Some(magic) = r.take_opt(4) else { return Err(r.short()); };
+        let Some(wire_bits) = r.u8_opt() else { return Err(r.short()); };
+        let Some(wire_page) = r.u32_opt() else { return Err(r.short()); };
+        if magic != PAGE_MAGIC || wire_bits != bits || wire_page != page {
             return Err(PagesError::Magic { page });
         }
-        let page_flags = r.u8()?;
+        let Some(page_flags) = r.u8_opt() else { return Err(r.short()); };
         if page_flags != 0 && page_flags != bep7::PAGE_FLAG_COMPACT {
             return Err(r.tag(page_flags));
         }
         if bits == 0 || bits > MOST_BITS || page >= (1u32 << bits) {
             return Err(PagesError::Count { page, count: u32::from(bits) });
         }
-        let names_count = usize::try_from(r.u32()?).unwrap_or(usize::MAX);
-        let cells_count = usize::try_from(r.u32()?).unwrap_or(usize::MAX);
-        let ids_count = usize::try_from(r.u32()?).unwrap_or(usize::MAX);
+        let Some(names_raw) = r.u32_opt() else { return Err(r.short()); };
+        let Some(cells_raw) = r.u32_opt() else { return Err(r.short()); };
+        let Some(ids_raw) = r.u32_opt() else { return Err(r.short()); };
+        let names_count = bep7::sat_usize(names_raw);
+        let cells_count = bep7::sat_usize(cells_raw);
+        let ids_count = bep7::sat_usize(ids_raw);
         if (page_flags & PAGE_FLAG_TASK_TABLE) != 0 && names_count != 0 {
             return Err(PagesError::Count {
                 page,
-                count: u32::try_from(names_count).unwrap_or(u32::MAX),
+                count: bep7::sat_u32(names_count),
             });
         }
         if (page_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0 && cells_count != 0 {
             return Err(PagesError::Count {
                 page,
-                count: u32::try_from(cells_count).unwrap_or(u32::MAX),
+                count: bep7::sat_u32(cells_count),
             });
         }
         let mut first = [0usize; SECTIONS + 1];
         let mut entries = 0usize;
         for slot in first.iter_mut().skip(1) {
-            let count = usize::try_from(r.u32()?).unwrap_or(usize::MAX);
-            entries = entries.checked_add(count).ok_or(PagesError::Short {
-                page,
-                at: u32::try_from(r.at).unwrap_or(u32::MAX),
-            })?;
+            let Some(count_raw) = r.u32_opt() else { return Err(r.short()); };
+            let count = bep7::sat_usize(count_raw);
+            let Some(next) = entries.checked_add(count) else {
+                return Err(PagesError::Short { page, at: bep7::sat_u32(r.at) });
+            };
+            entries = next;
             *slot = entries;
         }
-        let body_at = bep7::body_start_v7(entries, names_count, cells_count, ids_count)
-            .ok_or(PagesError::Short { page, at: u32::try_from(r.at).unwrap_or(u32::MAX) })?;
+        let Some(body_at) = bep7::body_start_v7(entries, names_count, cells_count, ids_count) else {
+            return Err(PagesError::Short { page, at: bep7::sat_u32(r.at) });
+        };
         if body_at > bytes.len() {
             return Err(PagesError::Short {
                 page,
-                at: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+                at: bep7::sat_u32(bytes.len()),
             });
         }
-        let starts = entries.checked_add(1).ok_or(PagesError::Short { page, at: bep7::sat_u32(r.at) })?;
-        list(&mut r, starts, IDX)?;
-        let dicts = PageDicts {
-            names: list(&mut r, names_count, NAME)?,
-            cells: list(&mut r, cells_count, DICT_CELL)?,
-            ids: list(&mut r, ids_count, ID)?,
+        let Some(starts) = entries.checked_add(1) else {
+            return Err(PagesError::Short { page, at: bep7::sat_u32(r.at) });
         };
+        if r.take_list_opt(starts, IDX).is_none() {
+            let err_at = if starts.checked_mul(IDX).is_none() { r.at } else { r.bytes.len() };
+            return Err(PagesError::Short { page, at: bep7::sat_u32(err_at) });
+        }
+        let Some(names) = r.take_list_opt(names_count, NAME) else {
+            let err_at = if names_count.checked_mul(NAME).is_none() { r.at } else { r.bytes.len() };
+            return Err(PagesError::Short { page, at: bep7::sat_u32(err_at) });
+        };
+        let Some(cells) = r.take_list_opt(cells_count, DICT_CELL) else {
+            let err_at = if cells_count.checked_mul(DICT_CELL).is_none() { r.at } else { r.bytes.len() };
+            return Err(PagesError::Short { page, at: bep7::sat_u32(err_at) });
+        };
+        let Some(ids) = r.take_list_opt(ids_count, ID) else {
+            let err_at = if ids_count.checked_mul(ID).is_none() { r.at } else { r.bytes.len() };
+            return Err(PagesError::Short { page, at: bep7::sat_u32(err_at) });
+        };
+        let dicts = PageDicts { names, cells, ids };
         let view = Self { key: sealed.key(), page, bytes, page_flags, first, dicts };
         if view.start(0) != body_at {
             return Err(PagesError::Starts { page, entry: 0 });
@@ -1715,7 +1944,7 @@ impl<'b> VerifiedPage<'b> {
         if view.start(entries) != bytes.len() {
             return Err(PagesError::Starts {
                 page,
-                entry: u32::try_from(entries).unwrap_or(u32::MAX),
+                entry: bep7::sat_u32(entries),
             });
         }
         Ok(view)
@@ -1779,7 +2008,10 @@ impl<'b> VerifiedPage<'b> {
         for (section, at) in [(ROWS, 5 * IDX + 3), (CELLS, IDX + cell_digest), (OWED_CELLS, IDX), (CAUSES, IDX)] {
             for bytes in self.entries(section) {
                 let mut r = Rd { bytes, at, page: self.page };
-                if Gen(r.u64()?) > root {
+                let Some(gen_raw) = r.u64_opt() else {
+                    return Err(r.short());
+                };
+                if Gen(gen_raw) > root {
                     return Err(PagesError::Total { page: self.page, field: "future generation" });
                 }
             }
@@ -1797,76 +2029,76 @@ impl<'b> VerifiedPage<'b> {
         let dicts = view.dicts;
         let page_flags = view.page_flags;
         let cell_prefix16 = (page_flags & PAGE_FLAG_CELL_PREFIX16) != 0;
-        let n_names = dicts.names_count();
-        let n_cells = dicts.cells_count();
         let n_ids = dicts.ids_count();
+        let eff_tasks = if is_task_table { tasks } else { None };
 
         // 1. Validate sorted unique `names_dict` (empty in TaskTable mode).
         {
-            let mut prev: Option<Name> = None;
-            let mut r = Rd { bytes: dicts.names, at: 0, page };
-            for _ in 0..n_names {
-                let at = r.at;
-                let n = r.name()?;
-                if prev.map_or(false, |last| last >= n) {
-                    return Err(PagesError::Unsorted {
-                        page,
-                        section: "names dictionary",
-                        at: u32::try_from(at).unwrap_or(u32::MAX),
-                    });
+            let mut prev: Option<&[u8]> = None;
+            let mut at = 0usize;
+            for chunk in dicts.names.chunks_exact(NAME) {
+                let Some(&kind_byte) = chunk.first() else {
+                    return Err(PagesError::Short { page, at: bep7::sat_u32(dicts.names.len()) });
+                };
+                if Kind::from_wire_byte(kind_byte).is_none() {
+                    return Err(PagesError::Tag { page, at: bep7::sat_u32(at), byte: kind_byte });
                 }
-                prev = Some(n);
+                if prev.map_or(false, |last| last >= chunk) {
+                    return Err(ValidateErr::Unsorted {
+                        section: UNSORTED_NAMES_DICT,
+                        at: bep7::sat_u32(at),
+                    }
+                    .into_pages_error(page));
+                }
+                prev = Some(chunk);
+                at = at.saturating_add(NAME);
             }
         }
         // 2. Validate sorted unique `cells_dict` (empty in global-delta compact mode).
         {
-            let mut prev: Option<(u32, Cell)> = None;
-            let mut r = Rd { bytes: dicts.cells, at: 0, page };
-            for _ in 0..n_cells {
-                let at = r.at;
-                let of_raw = r.u32()?;
-                let _ = check_name_or_task(of_raw, dicts, if is_task_table { tasks } else { None }, page)?;
-                let c = r.cell()?;
-                let cur = (of_raw, c);
+            let mut prev: Option<(u32, &[u8])> = None;
+            let mut at = 0usize;
+            for chunk in dicts.cells.chunks_exact(DICT_CELL) {
+                let of_raw = word(chunk);
+                if let Err(why) = validate_name_or_task(of_raw, dicts, eff_tasks) {
+                    return Err(why.into_pages_error(page));
+                }
+                let cell_slice = chunk.get(IDX..).unwrap_or(&[]);
+                let cur = (of_raw, cell_slice);
                 if prev.map_or(false, |last| last >= cur) {
-                    return Err(PagesError::Unsorted {
-                        page,
-                        section: "cells dictionary",
-                        at: u32::try_from(at).unwrap_or(u32::MAX),
-                    });
+                    return Err(ValidateErr::Unsorted {
+                        section: UNSORTED_CELLS_DICT,
+                        at: bep7::sat_u32(at),
+                    }
+                    .into_pages_error(page));
                 }
                 prev = Some(cur);
+                at = at.saturating_add(DICT_CELL);
             }
         }
         // 3. Validate sorted unique `ids_dict`.
         {
-            let mut prev: Option<ContentId> = None;
-            let mut r = Rd { bytes: dicts.ids, at: 0, page };
-            for _ in 0..n_ids {
-                let at = r.at;
-                let cur = r.id()?;
-                if prev.map_or(false, |last| last >= cur) {
-                    return Err(PagesError::Unsorted {
-                        page,
-                        section: "ids dictionary",
-                        at: u32::try_from(at).unwrap_or(u32::MAX),
-                    });
+            let mut prev: Option<&[u8]> = None;
+            let mut at = 0usize;
+            for chunk in dicts.ids.chunks_exact(ID) {
+                if prev.map_or(false, |last| last >= chunk) {
+                    return Err(ValidateErr::Unsorted {
+                        section: UNSORTED_IDS_DICT,
+                        at: bep7::sat_u32(at),
+                    }
+                    .into_pages_error(page));
                 }
-                prev = Some(cur);
+                prev = Some(chunk);
+                at = at.saturating_add(ID);
             }
         }
 
-        let eff_tasks = if is_task_table { tasks } else { None };
         // 4. Validate all eight sections in order.
         let mut r = Rd { bytes, at: view.start(0), page };
         for section in 0..SECTIONS {
             let is_cell_key = key_width(section) == CELL_ID;
+            let section_u8 = u8::try_from(section).unwrap_or(0);
             let section_name = SECTION_NAMES.get(section).copied().unwrap_or("");
-            let unsorted = |at: usize| PagesError::Unsorted {
-                page,
-                section: section_name,
-                at: u32::try_from(at).unwrap_or(u32::MAX),
-            };
             let mut prev_key: Option<u32> = None;
             let sec_from = view.first.get(section).copied().unwrap_or(0);
             let sec_to = view.first.get(section + 1).copied().unwrap_or(sec_from);
@@ -1875,10 +2107,12 @@ impl<'b> VerifiedPage<'b> {
                 if view.start(j) != start {
                     return Err(PagesError::Starts {
                         page,
-                        entry: u32::try_from(j).unwrap_or(u32::MAX),
+                        entry: bep7::sat_u32(j),
                     });
                 }
-                let key_idx = r.u32()?;
+                let Some(key_idx) = r.u32_opt() else {
+                    return Err(r.short());
+                };
                 if external {
                     if (section == READERS) != (page >= (1u32 << (bits - 1))) {
                         return Err(PagesError::Magic { page });
@@ -1905,106 +2139,195 @@ impl<'b> VerifiedPage<'b> {
                     }
                 }
                 if prev_key.map_or(false, |last| last >= key_idx) {
-                    return Err(unsorted(start));
+                    return Err(ValidateErr::Unsorted {
+                        section: section_u8,
+                        at: bep7::sat_u32(start),
+                    }
+                    .into_pages_error(page));
                 }
                 prev_key = Some(key_idx);
                 match section {
                     ROWS | OWED_TASKS | CAUSES if !whole => {
-                        let end = view.try_start(j + 1)?;
+                        let Some(end_raw) = view.start_raw(j + 1) else {
+                            return Err(r.short());
+                        };
+                        let Ok(end) = usize::try_from(end_raw) else {
+                            return Err(PagesError::Count { page, count: end_raw });
+                        };
                         if end < r.at || end > bytes.len() {
                             return Err(PagesError::Starts { page, entry: bep7::sat_u32(j) });
                         }
                         // Short fixed fields are diagnosed by the selected lookup.
                         if section == ROWS && end - start >= ROW_FIXED_V7 {
-                            let mut fields = Rd { bytes: view.try_entry(j)?, at: ROW_FIXED_V7 - 8, page };
-                            let definitions = bep7::sat_usize(fields.u32()?);
-                            let _observations = fields.u32()?;
-                            check_definitions(&mut fields, dicts, key_idx, global_delta, definitions)?;
+                            let Some(entry_bytes) = bytes.get(start..end) else {
+                                return Err(r.short());
+                            };
+                            let mut fields = Rd { bytes: entry_bytes, at: ROW_FIXED_V7 - 8, page };
+                            let Some(def_raw) = fields.u32_opt() else {
+                                return Err(fields.short());
+                            };
+                            if fields.u32_opt().is_none() {
+                                return Err(fields.short());
+                            }
+                            let definitions = bep7::sat_usize(def_raw);
+                            if let Err(why) = check_definitions(&mut fields, dicts, key_idx, global_delta, definitions) {
+                                return Err(why.into_pages_error(page));
+                            }
                         }
                         r.at = end;
                     }
-                    ROWS => read_row_v7(&mut r, key_idx, dicts, page_flags, eff_tasks, start)?,
+                    ROWS => {
+                        if let Err(why) = read_row_v7(&mut r, key_idx, dicts, page_flags, eff_tasks, start) {
+                            return Err(why.into_pages_error(page));
+                        }
+                    }
                     CELLS => {
                         if cell_prefix16 {
-                            let _ = r.take(CELL_PREFIX_LEN)?;
-                            let _gen = r.u64()?;
+                            if r.take_opt(CELL_PREFIX_LEN).is_none() || r.u64_opt().is_none() {
+                                return Err(r.short());
+                            }
                             if r.at.saturating_sub(start) != CELL_ENTRY_V7_COMPACT {
                                 return Err(PagesError::Starts {
                                     page,
-                                    entry: u32::try_from(j).unwrap_or(u32::MAX),
+                                    entry: bep7::sat_u32(j),
                                 });
                             }
                         } else {
-                            check_idx(r.u32()?, n_ids, page)?;
-                            let _gen = r.u64()?;
+                            let Some(id_idx) = r.u32_opt() else {
+                                return Err(r.short());
+                            };
+                            if let Err(why) = validate_idx(id_idx, n_ids) {
+                                return Err(why.into_pages_error(page));
+                            }
+                            if r.u64_opt().is_none() {
+                                return Err(r.short());
+                            }
                         }
                     }
                     OWED_CELLS => {
-                        let _gen = r.u64()?;
+                        if r.u64_opt().is_none() {
+                            return Err(r.short());
+                        }
                     }
                     OWED_TASKS => {
-                        let _phase = r.phase()?;
-                        check_idx(r.u32()?, n_ids, page)?;
-                        let _ = check_name_or_task(r.u32()?, dicts, eff_tasks, page)?;
+                        if let Err(why) = validate_phase(&mut r) {
+                            return Err(why.into_pages_error(page));
+                        }
+                        let Some(source_idx) = r.u32_opt() else {
+                            return Err(r.short());
+                        };
+                        if let Err(why) = validate_idx(source_idx, n_ids) {
+                            return Err(why.into_pages_error(page));
+                        }
+                        let Some(file_raw) = r.u32_opt() else {
+                            return Err(r.short());
+                        };
+                        if let Err(why) = validate_name_or_task(file_raw, dicts, eff_tasks) {
+                            return Err(why.into_pages_error(page));
+                        }
                     }
                     FILES => {
-                        let count = r.count(FILE_MEMBER_V7)?;
+                        let count = match r.count_opt(FILE_MEMBER_V7) {
+                            Ok(n) => n,
+                            Err(RdCountErr::Short) => return Err(r.short()),
+                            Err(RdCountErr::Count(c)) => return Err(PagesError::Count { page, count: c }),
+                        };
                         let mut prev_member: Option<u32> = None;
                         for _ in 0..count {
                             let at = r.at;
-                            let m_idx = r.u32()?;
+                            let Some(m_idx) = r.u32_opt() else {
+                                return Err(r.short());
+                            };
                             if !external {
-                                check_name_or_task(m_idx, dicts, eff_tasks, page)?;
+                                if let Err(why) = validate_name_or_task(m_idx, dicts, eff_tasks) {
+                                    return Err(why.into_pages_error(page));
+                                }
                             }
                             if prev_member.map_or(false, |last| last >= m_idx) {
-                                return Err(unsorted(at));
+                                return Err(ValidateErr::Unsorted {
+                                    section: section_u8,
+                                    at: bep7::sat_u32(at),
+                                }
+                                .into_pages_error(page));
                             }
                             prev_member = Some(m_idx);
-                            match r.u8()? {
+                            let Some(tag) = r.u8_opt() else {
+                                return Err(r.short());
+                            };
+                            match tag {
                                 0 => {
-                                    if r.take(IDX + 3 + IDX)?.iter().any(|&b| b != 0) {
+                                    let Some(pad) = r.take_opt(IDX + 3 + IDX) else {
+                                        return Err(r.short());
+                                    };
+                                    if pad.iter().any(|&b| b != 0) {
                                         return Err(PagesError::Tag {
                                             page,
-                                            at: u32::try_from(at).unwrap_or(u32::MAX),
+                                            at: bep7::sat_u32(at),
                                             byte: 0,
                                         });
                                     }
                                 }
                                 1 => {
-                                    check_idx(r.u32()?, n_ids, page)?;
-                                    let _phase = r.phase()?;
-                                    check_idx(r.u32()?, n_ids, page)?;
+                                    let Some(key_id) = r.u32_opt() else {
+                                        return Err(r.short());
+                                    };
+                                    if let Err(why) = validate_idx(key_id, n_ids) {
+                                        return Err(why.into_pages_error(page));
+                                    }
+                                    if let Err(why) = validate_phase(&mut r) {
+                                        return Err(why.into_pages_error(page));
+                                    }
+                                    let Some(src_id) = r.u32_opt() else {
+                                        return Err(r.short());
+                                    };
+                                    if let Err(why) = validate_idx(src_id, n_ids) {
+                                        return Err(why.into_pages_error(page));
+                                    }
                                 }
                                 tag => return Err(r.tag(tag)),
                             }
                         }
                     }
                     CAUSES => {
-                        let _ = read_cause_v7(&mut r, dicts, global_delta, eff_tasks)?;
+                        if let Err(why) = validate_cause_v7(&mut r, dicts, global_delta, eff_tasks) {
+                            return Err(why.into_pages_error(page));
+                        }
                         let entry_len = r.at.saturating_sub(start);
                         if entry_len != CAUSE_SHORT_V7 && entry_len != CAUSE_READ_MOVED_V7 {
                             return Err(PagesError::Starts {
                                 page,
-                                entry: u32::try_from(j).unwrap_or(u32::MAX),
+                                entry: bep7::sat_u32(j),
                             });
                         }
                     }
                     RECORDS => {
-                        check_idx(r.u32()?, n_ids, page)?;
+                        let Some(id_idx) = r.u32_opt() else {
+                            return Err(r.short());
+                        };
+                        if let Err(why) = validate_idx(id_idx, n_ids) {
+                            return Err(why.into_pages_error(page));
+                        }
                     }
                     READERS => {
-                        let count = bep7::sat_usize(r.u32()?);
+                        let Some(count_raw) = r.u32_opt() else {
+                            return Err(r.short());
+                        };
+                        let count = bep7::sat_usize(count_raw);
                         if count == 0 {
                             return Err(PagesError::Count { page, count: 0 });
                         }
-                        let rflags = r.u8()?;
+                        let Some(rflags) = r.u8_opt() else {
+                            return Err(r.short());
+                        };
                         if rflags & !(READER_FLAG_BLOOMS | READER_FLAG_SPARSE_BLOOMS) != 0
                             || (rflags & (READER_FLAG_BLOOMS | READER_FLAG_SPARSE_BLOOMS))
                                 == (READER_FLAG_BLOOMS | READER_FLAG_SPARSE_BLOOMS)
                         {
                             return Err(r.tag(rflags));
                         }
-                        let pad = r.take(3)?;
+                        let Some(pad) = r.take_opt(3) else {
+                            return Err(r.short());
+                        };
                         if pad.iter().any(|&b| b != 0) {
                             return Err(PagesError::Tag {
                                 page,
@@ -2013,24 +2336,39 @@ impl<'b> VerifiedPage<'b> {
                             });
                         }
                         if global_delta {
-                            let ids_byte_len = bep7::sat_usize(r.u32()?);
+                            let Some(ids_byte_len_raw) = r.u32_opt() else {
+                                return Err(r.short());
+                            };
+                            let ids_byte_len = bep7::sat_usize(ids_byte_len_raw);
                             let vstart = r.at;
-                            let mut vbytes = r.take(ids_byte_len)?;
+                            let Some(mut vbytes) = r.take_opt(ids_byte_len) else {
+                                return Err(r.short());
+                            };
                             let mut prev_reader: Option<u32> = None;
                             for _ in 0..count {
-                                let delta = bep7::decode_varint(&mut vbytes).ok_or(PagesError::Short {
-                                    page,
-                                    at: bep7::sat_u32(r.at),
-                                })?;
+                                let Some(delta) = bep7::decode_varint(&mut vbytes) else {
+                                    return Err(PagesError::Short {
+                                        page,
+                                        at: bep7::sat_u32(r.at),
+                                    });
+                                };
                                 let reader_id = match prev_reader {
                                     None => delta,
-                                    Some(p) => p
-                                        .checked_add(1)
-                                        .and_then(|v| v.checked_add(delta))
-                                        .ok_or_else(|| unsorted(vstart))?,
+                                    Some(p) => {
+                                        let Some(next) = p.checked_add(1).and_then(|v| v.checked_add(delta)) else {
+                                            return Err(ValidateErr::Unsorted {
+                                                section: section_u8,
+                                                at: bep7::sat_u32(vstart),
+                                            }
+                                            .into_pages_error(page));
+                                        };
+                                        next
+                                    }
                                 };
                                 if !external {
-                                    check_name_or_task(reader_id, dicts, eff_tasks, page)?;
+                                    if let Err(why) = validate_name_or_task(reader_id, dicts, eff_tasks) {
+                                        return Err(why.into_pages_error(page));
+                                    }
                                 }
                                 prev_reader = Some(reader_id);
                             }
@@ -2044,18 +2382,33 @@ impl<'b> VerifiedPage<'b> {
                             let mut prev_reader: Option<u32> = None;
                             for _ in 0..count {
                                 let at = r.at;
-                                let reader_id = r.u32()?;
-                                let _ = check_name_or_task(reader_id, dicts, eff_tasks, page)?;
+                                let Some(reader_id) = r.u32_opt() else {
+                                    return Err(r.short());
+                                };
+                                if let Err(why) = validate_name_or_task(reader_id, dicts, eff_tasks) {
+                                    return Err(why.into_pages_error(page));
+                                }
                                 if prev_reader.map_or(false, |last| last >= reader_id) {
-                                    return Err(unsorted(at));
+                                    return Err(ValidateErr::Unsorted {
+                                        section: section_u8,
+                                        at: bep7::sat_u32(at),
+                                    }
+                                    .into_pages_error(page));
                                 }
                                 prev_reader = Some(reader_id);
                             }
                         }
                         if (rflags & READER_FLAG_BLOOMS) != 0 {
-                            let _ = list(&mut r, count, 16)?;
+                            if r.take_list_opt(count, 16).is_none() {
+                                let err_at = if count.checked_mul(16).is_none() { r.at } else { r.bytes.len() };
+                                return Err(PagesError::Short { page, at: bep7::sat_u32(err_at) });
+                            }
                         } else if (rflags & READER_FLAG_SPARSE_BLOOMS) != 0 {
-                            let bcount = r.count(SPARSE_BLOOM_ENTRY)?;
+                            let bcount = match r.count_opt(SPARSE_BLOOM_ENTRY) {
+                                Ok(n) => n,
+                                Err(RdCountErr::Short) => return Err(r.short()),
+                                Err(RdCountErr::Count(c)) => return Err(PagesError::Count { page, count: c }),
+                            };
                             if bcount == 0 || bcount > count {
                                 return Err(PagesError::Count {
                                     page,
@@ -2065,12 +2418,20 @@ impl<'b> VerifiedPage<'b> {
                             let mut prev_bidx: Option<u32> = None;
                             for _ in 0..bcount {
                                 let at = r.at;
-                                let ridx = r.u32()?;
-                                let _ = r.take(16)?;
+                                let Some(ridx) = r.u32_opt() else {
+                                    return Err(r.short());
+                                };
+                                if r.take_opt(16).is_none() {
+                                    return Err(r.short());
+                                }
                                 if bep7::sat_usize(ridx) >= count
                                     || prev_bidx.map_or(false, |last| last >= ridx)
                                 {
-                                    return Err(unsorted(at));
+                                    return Err(ValidateErr::Unsorted {
+                                        section: section_u8,
+                                        at: bep7::sat_u32(at),
+                                    }
+                                    .into_pages_error(page));
                                 }
                                 prev_bidx = Some(ridx);
                             }
@@ -2083,7 +2444,7 @@ impl<'b> VerifiedPage<'b> {
         if r.at != bytes.len() {
             return Err(PagesError::Trailing {
                 page,
-                at: u32::try_from(r.at).unwrap_or(u32::MAX),
+                at: bep7::sat_u32(r.at),
             });
         }
         Ok(())
@@ -2098,11 +2459,38 @@ impl<'b> VerifiedPage<'b> {
     fn try_find_by_idx(&self, section: usize, target: u32) -> Result<Option<&'b [u8]>, PagesError> {
         let from = self.first.get(section).copied().unwrap_or(0);
         let to = self.first.get(section.saturating_add(1)).copied().unwrap_or(from);
+        if from >= to {
+            return Ok(None);
+        }
+        let body = self.try_start(0)?;
         let (mut lo, mut hi) = (from, to);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let entry = self.try_entry(mid)?;
-            let k = Rd { bytes: entry, at: 0, page: self.page }.u32()?;
+            let Some(start_raw) = self.start_raw(mid) else {
+                return Err(PagesError::Short { page: self.page, at: bep7::sat_u32(self.bytes.len()) });
+            };
+            let Ok(start) = usize::try_from(start_raw) else {
+                return Err(PagesError::Count { page: self.page, count: start_raw });
+            };
+            let Some(next) = mid.checked_add(1) else {
+                return Err(PagesError::Starts { page: self.page, entry: bep7::sat_u32(mid) });
+            };
+            let Some(end_raw) = self.start_raw(next) else {
+                return Err(PagesError::Short { page: self.page, at: bep7::sat_u32(self.bytes.len()) });
+            };
+            let Ok(end) = usize::try_from(end_raw) else {
+                return Err(PagesError::Count { page: self.page, count: end_raw });
+            };
+            if start < body || start > end || end > self.bytes.len() {
+                return Err(PagesError::Starts { page: self.page, entry: bep7::sat_u32(mid) });
+            }
+            let Some(entry) = self.bytes.get(start..end) else {
+                return Err(PagesError::Short { page: self.page, at: bep7::sat_u32(self.bytes.len()) });
+            };
+            let mut key_rd = Rd { bytes: entry, at: 0, page: self.page };
+            let Some(k) = key_rd.u32_opt() else {
+                return Err(key_rd.short());
+            };
             match k.cmp(&target) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
@@ -2191,8 +2579,12 @@ impl<'b> VerifiedPage<'b> {
         let Some(b) = self.try_find_name_with_tasks(ROWS, wanted, t)? else { return Ok(None) };
         let row = StoredRow::from_checked_v7(b, self.dicts, self.page_flags, t, self.page)?;
         let mut r = Rd { bytes: b, at: 0, page: self.page };
-        let owner = r.u32()?;
-        read_row_v7(&mut r, owner, self.dicts, self.page_flags, t, 0)?;
+        let Some(owner) = r.u32_opt() else {
+            return Err(r.short());
+        };
+        if let Err(why) = read_row_v7(&mut r, owner, self.dicts, self.page_flags, t, 0) {
+            return Err(why.into_pages_error(self.page));
+        }
         Ok(Some(row))
     }
 
@@ -2207,8 +2599,12 @@ impl<'b> VerifiedPage<'b> {
         let tasks = self.lookup_tasks(tasks)?;
         let Some(b) = self.try_find_name_with_tasks(ROWS, wanted, tasks)? else { return Ok(None) };
         let mut r = Rd { bytes: b, at: 0, page: self.page };
-        let owner = r.u32()?;
-        read_row_v7(&mut r, owner, self.dicts, self.page_flags, tasks, 0)?;
+        let Some(owner) = r.u32_opt() else {
+            return Err(r.short());
+        };
+        if let Err(why) = read_row_v7(&mut r, owner, self.dicts, self.page_flags, tasks, 0) {
+            return Err(why.into_pages_error(self.page));
+        }
         self.materialize_row(b, tasks, alloc).map(Some)
     }
 
@@ -2238,6 +2634,23 @@ impl<'b> VerifiedPage<'b> {
     /// Looks up `wanted`'s row on either a compact `TaskTable` or self-contained `BEP9` page.
     pub fn row_with_tasks(&self, wanted: Name, tasks: &TaskTable<'_>) -> Option<StoredRow<'b>> {
         self.try_row(wanted, Some(tasks)).unwrap_or(None)
+    }
+
+    /// Read a row's fixed header (`RowFacts`, `reads_len`, `defines_len`) in O(1) after
+    /// binary search, without a full observation varint walk.
+    pub fn row_header_with_tasks(
+        &self,
+        wanted: Name,
+        tasks: Option<&TaskTable<'_>>,
+    ) -> Result<Option<(RowFacts, u32, u32)>, PagesError> {
+        let t = self.lookup_tasks(tasks)?;
+        let Some(b) = self.try_find_name_with_tasks(ROWS, wanted, t)? else { return Ok(None) };
+        let row = StoredRow::from_checked_v7(b, self.dicts, self.page_flags, t, self.page)?;
+        Ok(Some((
+            row.facts,
+            bep7::sat_u32(row.reads_len()),
+            bep7::sat_u32(row.defines().len()),
+        )))
     }
 
     /// O(log R) existence check for `wanted`'s row without decoding `row_facts_v7` or `TaskTable::name_of`.

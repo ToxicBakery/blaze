@@ -10859,6 +10859,375 @@ impl<A: Allocator + Clone> Plain<A> {
         }
     }
 
+    /// Validate unmapped roots when the commit sees no mapped prior segments.
+    fn reused_par_validate_unmapped(&self, sets: &[Key]) -> Result<(), StoreError> {
+        let follow_indexes = self.plant() != Plant::IndexNotFollowed;
+        for root in sets.iter() {
+            self.count_reach_work();
+            let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else {
+                return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.0 });
+            };
+            if reach_of(got.tag) == TagReach::Indexes && follow_indexes {
+                for index_chunk in got.bytes.chunks_exact(32) {
+                    self.count_reach_work();
+                    let Ok(bytes) = <[u8; 32]>::try_from(index_chunk) else { continue };
+                    let index = ContentId(bytes);
+                    let Some(held) = self.get_mapped_in(&[Namespace::LOCAL], &Key(index)) else {
+                        return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.0, index });
+                    };
+                    if reach_of(held.tag) != TagReach::IndexKeys {
+                        return Err(StoreError::NotAnIndex { root: root.0, key: index, tag: held.tag });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Populate prior-root direct keys and replaced-index diff keys before candidate collection.
+    fn reused_par_collect_prior(
+        &self,
+        prior_roots: &[usize],
+        sets: &[Key],
+        follow_indexes: bool,
+        maps: &mut ReusedMaps<'_, A>,
+    ) -> Result<(), StoreError> {
+        if prior_roots.is_empty() {
+            return Ok(());
+        }
+        if follow_indexes {
+            self.collect_followed_indexes(prior_roots, &mut maps.followed)?;
+        }
+        for &i in prior_roots.iter() {
+            self.count_reach_work();
+            let Some(root) = self.manifest.roots.get(i) else { continue };
+            self.count_reach_work();
+            maps.prior_direct.insert(root.key.0, ());
+            if let Some((map, entry)) = self.find_in(&[Namespace::LOCAL], &Key(root.key))
+                .filter(|(_, entry)| matches!(reach_of(entry.tag), TagReach::RootKeys | TagReach::Indexes))
+                .and_then(|(at, entry)| self.maps.get(at).map(|map| (map, entry)))
+            {
+                for chunk in map.payload(&entry).chunks_exact(32) {
+                    self.count_reach_work();
+                    if let Some(&raw) = crate::prefix::<32>(chunk) {
+                        self.count_reach_work();
+                        maps.prior_direct.insert(raw, ());
+                    }
+                }
+            }
+        }
+        if follow_indexes && !maps.followed.is_empty() {
+            for root in sets.iter() {
+                self.count_reach_work();
+                let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else { continue };
+                if reach_of(got.tag) == TagReach::Indexes {
+                    for chunk in got.bytes.chunks_exact(32) {
+                        self.count_reach_work();
+                        if let Some(&raw) = crate::prefix::<32>(chunk) {
+                            self.count_reach_work();
+                            maps.sets_indexes.insert(raw, ());
+                        }
+                    }
+                }
+            }
+            if self.small_replacement(&maps.followed, &maps.sets_indexes) {
+                for raw in maps.followed.keys() {
+                    self.count_reach_work();
+                    if maps.sets_indexes.contains_key(raw) {
+                        continue;
+                    }
+                    if let Some((idx_map, idx_entry)) = self.find_in(&[Namespace::LOCAL], &Key(ContentId(*raw)))
+                        .filter(|(_, entry)| reach_of(entry.tag) == TagReach::IndexKeys)
+                        .and_then(|(at, entry)| self.maps.get(at).map(|map| (map, entry)))
+                    {
+                        self.count_reach_work();
+                        maps.visited_indexes.insert(*raw, ());
+                        for key_chunk in idx_map.payload(&idx_entry).chunks_exact(32) {
+                            self.count_reach_work();
+                            if let Some(&key_raw) = crate::prefix::<32>(key_chunk) {
+                                self.count_reach_work();
+                                maps.prior_diff_keys.insert(key_raw, ());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Collect candidate reused keys named by `sets` that live in committed prior segments.
+    fn reused_par_collect_pending(
+        &self,
+        sets: &[Key],
+        other_roots: &[usize],
+        staged_ids: &[u64],
+        flags: ReusedFlags,
+        maps: &mut ReusedMaps<'_, A>,
+    ) -> Result<(), StoreError> {
+        let reused_id = |at: usize| {
+            let id = self.maps.get(at)?.seg().id;
+            staged_ids.binary_search(&id).is_err().then_some(id)
+        };
+        let mut other_followed_loaded = false;
+        let mut set_index_checks = 0usize;
+
+        for root in sets.iter() {
+            self.count_reach_work();
+            if !maps.prior_direct.contains_key(&root.0.0) {
+                if let Some(id) = self.find_in(&[Namespace::LOCAL], root).and_then(|(at, _)| reused_id(at)) {
+                    self.count_reach_work();
+                    maps.pending.insert(root.0.0, id);
+                }
+            }
+            let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else {
+                return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.0 });
+            };
+            if reach_of(got.tag) == TagReach::Indexes && flags.follow_indexes {
+                for index_chunk in got.bytes.chunks_exact(32) {
+                    self.count_reach_work();
+                    let Ok(bytes) = <[u8; 32]>::try_from(index_chunk) else { continue };
+                    self.count_reach_work();
+                    maps.sets_indexes.insert(bytes, ());
+                    if maps.followed.contains_key(&bytes) {
+                        // Already followed by an unexpired indexed root in this view: both the
+                        // index record and every key it lists are already live.
+                        maps.pending.remove(&bytes);
+                        continue;
+                    }
+                    if let Some(id) = self.find_in(&[Namespace::LOCAL], &Key(ContentId(bytes)))
+                        .and_then(|(at, _)| reused_id(at))
+                    {
+                        set_index_checks += 1;
+                        // With complete coverage the final join subtracts both
+                        // indexes and their leaves, without looking up each root.
+                        if !flags.certified && !other_followed_loaded {
+                            if set_index_checks <= 32 {
+                                // Small delta edit: avoid building a 65k-entry hash map by
+                                // querying `other_roots` via per-root Sidecar + binary search.
+                                if self.index_in_live_roots(&bytes, other_roots, flags.trust_corrupt)? {
+                                    self.count_reach_work();
+                                    maps.followed.insert(bytes, ());
+                                    maps.pending.remove(&bytes);
+                                    continue;
+                                }
+                            } else {
+                                self.collect_followed_indexes(other_roots, &mut maps.followed)?;
+                                other_followed_loaded = true;
+                            }
+                        }
+                        if maps.followed.contains_key(&bytes) {
+                            maps.pending.remove(&bytes);
+                            continue;
+                        }
+                        self.count_reach_work();
+                        maps.pending.insert(bytes, id);
+                    }
+                    self.count_reach_work();
+                    if maps.checked_indexes.insert(bytes, ()).is_some() {
+                        continue;
+                    }
+                    let index = ContentId(bytes);
+                    let Some(held) = self.get_mapped_in(&[Namespace::LOCAL], &Key(index)) else {
+                        return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.0, index });
+                    };
+                    if reach_of(held.tag) != TagReach::IndexKeys {
+                        return Err(StoreError::NotAnIndex { root: root.0, key: index, tag: held.tag });
+                    }
+                    for key_chunk in held.bytes.chunks_exact(32) {
+                        self.count_reach_work();
+                        let Ok(key_bytes) = <[u8; 32]>::try_from(key_chunk) else { continue };
+                        if maps.prior_diff_keys.contains_key(&key_bytes) || maps.prior_direct.contains_key(&key_bytes) {
+                            continue;
+                        }
+                        if let Some(id) = self.find_in(&self.cfg.reads, &Key(ContentId(key_bytes))).and_then(|(at, _)| reused_id(at)) {
+                            self.count_reach_work();
+                            maps.pending.insert(key_bytes, id);
+                        }
+                    }
+                }
+            } else if reach_of(got.tag) == TagReach::RootKeys {
+                for key_chunk in got.bytes.chunks_exact(32) {
+                    self.count_reach_work();
+                    let Ok(bytes) = <[u8; 32]>::try_from(key_chunk) else { continue };
+                    if maps.prior_direct.contains_key(&bytes) || maps.prior_diff_keys.contains_key(&bytes) {
+                        continue;
+                    }
+                    if let Some(id) = self.find_in(&self.cfg.reads, &Key(ContentId(bytes))).and_then(|(at, _)| reused_id(at)) {
+                        self.count_reach_work();
+                        maps.pending.insert(bytes, id);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Probe caller-hinted replaced indexes after verifying liveness. Returns true when pending is empty.
+    fn reused_par_probe_hints(
+        &self,
+        roots: ReusedRoots<'_>,
+        flags: ReusedFlags,
+        maps: &mut ReusedMaps<'_, A>,
+    ) -> Result<bool, StoreError> {
+        if !flags.follow_indexes || self.replaced_index_hints.is_empty() {
+            return Ok(maps.pending.is_empty());
+        }
+        for hint in self.replaced_index_hints.iter() {
+            self.count_reach_work();
+            let raw = hint.0.0;
+            if maps.visited_indexes.contains_key(&raw) {
+                continue;
+            }
+            let live = maps.followed.contains_key(&raw)
+                || self.index_in_live_roots(&raw, roots.prior, flags.trust_corrupt)?
+                || (!flags.certified && self.index_in_live_roots(&raw, roots.other, flags.trust_corrupt)?);
+            if !live {
+                continue;
+            }
+            self.count_reach_work();
+            maps.visited_indexes.insert(raw, ());
+            maps.pending.remove(&raw);
+            if let Some((idx_map, idx_entry)) = self.find_in(&[Namespace::LOCAL], hint)
+                .filter(|(_, entry)| reach_of(entry.tag) == TagReach::IndexKeys)
+                .and_then(|(at, entry)| self.maps.get(at).map(|map| (map, entry)))
+            {
+                for key_chunk in idx_map.payload(&idx_entry).chunks_exact(32) {
+                    self.count_reach_work();
+                    let Ok(key_raw) = <[u8; 32]>::try_from(key_chunk) else { continue };
+                    maps.pending.remove(&key_raw);
+                }
+            }
+            if maps.pending.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(maps.pending.is_empty())
+    }
+
+    /// Verify certified reverse-index witness claims. Returns true when pending is empty.
+    fn reused_par_probe_certified<P: Par>(
+        &self,
+        edits: &[RootEdit],
+        now_ns: u64,
+        maps: &mut ReusedMaps<'_, A>,
+        new_sidecars: &mut CapVec<(ContentId, SidecarRecord)>,
+        par: &P,
+    ) -> Result<bool, StoreError> {
+        let replacements = self.witness_replacements(edits.iter(), now_ns);
+        let mut claims = Map::<usize, Vec<[u8; 32], &A>, FixedState, &A>::new(MapOpts {
+            hasher: FixedState, alloc: &self.alloc, capacity: None,
+        });
+        for key in maps.pending.keys() {
+            self.count_reach_work();
+            #[cfg(test)]
+            {
+                let (lookups, fallback) = self.reverse_probes.get();
+                self.reverse_probes.set((lookups + 1, fallback));
+            }
+            if let Some(idx) = self.candidate_root(key, &replacements, now_ns) {
+                self.count_reach_work();
+                claims.entry(idx).or_insert_with(|| Vec::new_in(&self.alloc)).push(*key);
+            }
+        }
+        for (&idx, keys) in claims.iter() {
+            self.count_reach_work();
+            // Isolate each witness. Another root proving a key must
+            // not mask a forged posting in this frame.
+            let mut unchecked = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: Some(keys.len()) });
+            let mut visited = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
+            for key in keys.iter() {
+                self.count_reach_work();
+                unchecked.insert(*key, 0);
+            }
+            self.probe_live_root_par(idx, false, false, &maps.sets_indexes, &mut visited, &mut unchecked, new_sidecars, par)?;
+            if !unchecked.is_empty() {
+                // This frame cannot certify the query. Bypass all
+                // filters and conservatively touch any unresolved key.
+                for (i, root) in self.manifest.roots.iter().enumerate() {
+                    self.count_reach_work();
+                    if root.live_at(now_ns) {
+                        #[cfg(test)]
+                        {
+                            let (lookups, fallback) = self.reverse_probes.get();
+                            self.reverse_probes.set((lookups, fallback + 1));
+                        }
+                        self.probe_live_root_par(i, false, false, &maps.sets_indexes, &mut maps.visited_indexes, &mut maps.pending, new_sidecars, par)?;
+                        if maps.pending.is_empty() {
+                            return Ok(true);
+                        }
+                    }
+                }
+                break;
+            }
+            for key in keys.iter() {
+                self.count_reach_work();
+                maps.pending.remove(key);
+            }
+        }
+        Ok(maps.pending.is_empty())
+    }
+
+    /// Probe sidecar-filtered and unfiltered other live roots. Returns true when pending is empty.
+    fn reused_par_probe_other<P: Par>(
+        &self,
+        other_roots: &[usize],
+        trust_corrupt: bool,
+        maps: &mut ReusedMaps<'_, A>,
+        new_sidecars: &mut CapVec<(ContentId, SidecarRecord)>,
+        par: &P,
+    ) -> Result<bool, StoreError> {
+        let arena = Erased::new(&self.alloc);
+        let scratch = arena.handle();
+        with (alloc = scratch) {
+            let mut unfiltered = CapVec::<usize>::new();
+            for &idx in other_roots.iter() {
+                self.count_reach_work();
+                let Some(root) = self.manifest.roots.get(idx) else { continue };
+                let sidecar_id = self.sidecar.root_digest(&root.key);
+                #[cfg(test)]
+                {
+                    let (lookups, fallback) = self.reverse_probes.get();
+                    self.reverse_probes.set((lookups, fallback + 1));
+                }
+                match self.sidecar.may_contain_any_digest(&sidecar_id, maps.pending.keys(), trust_corrupt) {
+                    Some(false) => continue,
+                    Some(true) => {
+                        self.probe_live_root_par(idx, false, false, &maps.sets_indexes, &mut maps.visited_indexes, &mut maps.pending, new_sidecars, par)?;
+                        if maps.pending.is_empty() {
+                            return Ok(true);
+                        }
+                    }
+                    None => unfiltered.push(idx),
+                }
+            }
+            let mut large_unfiltered = CapVec::<usize>::new();
+            for &idx in unfiltered.iter() {
+                self.count_reach_work();
+                let Some(root) = self.manifest.roots.get(idx) else { continue };
+                let is_large_indexed = self
+                    .find_in(&[Namespace::LOCAL], &Key(root.key))
+                    .is_some_and(|(_, entry)| reach_of(entry.tag) == TagReach::Indexes && entry.len.widen_to::<usize>() >= Self::ROOT_SIDECAR_MIN_INDEXES * 32);
+                if is_large_indexed {
+                    large_unfiltered.push(idx);
+                } else {
+                    self.probe_live_root_par(idx, false, false, &maps.sets_indexes, &mut maps.visited_indexes, &mut maps.pending, new_sidecars, par)?;
+                    if maps.pending.is_empty() {
+                        return Ok(true);
+                    }
+                }
+            }
+            for &idx in large_unfiltered.iter() {
+                self.count_reach_work();
+                self.probe_live_root_par(idx, false, true, &maps.sets_indexes, &mut maps.visited_indexes, &mut maps.pending, new_sidecars, par)?;
+                if maps.pending.is_empty() {
+                    return Ok(true);
+                }
+            }
+            Ok(maps.pending.is_empty())
+        }
+    }
+
     /// `(live, all)`: the bytes `seg`'s records take (each payload aligned, and its entry),
     /// those reached from `roots` (a pointer's only in the row of its newest value) and all.
     /// The committed segment of each record a root in `edits` names (the root's own record
@@ -10877,375 +11246,70 @@ impl<A: Allocator + Clone> Plain<A> {
         with (alloc = scratch) {
             let mut out = CapVec::new();
             let mut sets = CapVec::<Key>::with_capacity(edits.len());
-            let mut edited_names = CapVec::<&str>::with_capacity(edits.len());
             for edit in edits {
                 self.count_reach_work();
-                if let RootEdit::Set { name, key, renew_only: false, .. } = edit {
+                if let RootEdit::Set { key, renew_only: false, .. } = edit {
                     sets.push(*key);
-                    edited_names.push(name.as_str());
                 }
             }
             if sets.is_empty() {
                 return Ok(out);
             }
-            // Cold / no-mapped-segments fast path: with zero mapped segments (either cold store or
-            // targeted commit mapping proved no committing/root key matched any existing segment), no
-            // record can be reused from a prior segment (`out` is empty). Still validate `RootGone` /
-            // `IndexGone` / `NotAnIndex` before the commit builds filters for its new indexed roots.
             if self.maps.is_empty() {
-                let follow_indexes = self.plant() != Plant::IndexNotFollowed;
-                for root in sets.iter() {
-                    self.count_reach_work();
-                    let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else {
-                        return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.0 });
-                    };
-                    if reach_of(got.tag) == TagReach::Indexes && follow_indexes {
-                        for index_chunk in got.bytes.chunks_exact(32) {
-                            self.count_reach_work();
-                            let Ok(bytes) = <[u8; 32]>::try_from(index_chunk) else { continue };
-                            let index = ContentId(bytes);
-                            let Some(held) = self.get_mapped_in(&[Namespace::LOCAL], &Key(index)) else {
-                                return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.0, index });
-                            };
-                            if reach_of(held.tag) != TagReach::IndexKeys {
-                                return Err(StoreError::NotAnIndex { root: root.0, key: index, tag: held.tag });
-                            }
-                        }
-                    }
-                }
+                self.reused_par_validate_unmapped(sets.as_slice())?;
                 return Ok(out);
             }
             let mut prior_roots = CapVec::new();
             let mut other_roots = CapVec::new();
-            self.partition_live_roots(
-                now_ns,
-                edited_names.as_slice(),
-                |i, _| with (alloc = scratch) { prior_roots.push(i) },
-                |i| with (alloc = scratch) { other_roots.push(i) },
-            );
-            // Candidate-driven semi-join: collect ONLY the keys named by `edits` that already live in
-            // a readable committed segment and are not already reached by `prior_roots` (unchanged
-            // followed page indexes, replaced prior page indexes, or prior direct roots). This avoids
-            // both eager foreground Sidecar builds and segment-wide `find_in` over unchanged keys.
-            let mut pending: Map<[u8; 32], u64, BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
-            // Private maps resolve keys during validation. Their segment rows belong to this flip.
+            {
+                let mut edited_names = CapVec::<&str>::with_capacity(edits.len());
+                for edit in edits {
+                    if let RootEdit::Set { name, renew_only: false, .. } = edit {
+                        edited_names.push(name.as_str());
+                    }
+                }
+                self.partition_live_roots(
+                    now_ns,
+                    edited_names.as_slice(),
+                    |i, _| with (alloc = scratch) { prior_roots.push(i) },
+                    |i| with (alloc = scratch) { other_roots.push(i) },
+                );
+                edited_names.drop_with(scratch);
+            }
             let mut staged_ids = CapVec::<u64>::new();
             staged_ids.extend_from_iter(self.staged_segments.iter().map(|item| item.seg.id));
             staged_ids.sort_unstable();
-            let reused_id = |at: usize| {
-                let id = self.maps.get(at)?.seg().id;
-                staged_ids.binary_search(&id).is_err().then_some(id)
+            let mut maps = ReusedMaps::new(&self.alloc);
+            let flags = ReusedFlags {
+                certified: self.certified_roots(),
+                follow_indexes: self.plant() != Plant::IndexNotFollowed,
+                trust_corrupt: self.plant() == Plant::TrustsCorruptSidecar,
             };
-            let mut followed: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
-            let mut sets_indexes: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
-            let mut checked_indexes: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
-            let mut visited_indexes: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
-            let mut prior_direct: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
-            let mut prior_diff_keys: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
-            let certified = self.certified_roots();
-            let mut other_followed_loaded = false;
-            let follow_indexes = self.plant() != Plant::IndexNotFollowed;
-            let trust_corrupt = self.plant() == Plant::TrustsCorruptSidecar;
-            let mut set_index_checks = 0usize;
 
-            if !prior_roots.is_empty() {
-                if follow_indexes {
-                    self.collect_followed_indexes(&prior_roots, &mut followed)?;
-                }
-                for &i in prior_roots.iter() {
-                    self.count_reach_work();
-                    let Some(root) = self.manifest.roots.get(i) else { continue };
-                    self.count_reach_work();
-                    prior_direct.insert(root.key.0, ());
-                    if let Some((map, entry)) = self.find_in(&[Namespace::LOCAL], &Key(root.key))
-                        .filter(|(_, entry)| matches!(reach_of(entry.tag), TagReach::RootKeys | TagReach::Indexes))
-                        .and_then(|(at, entry)| self.maps.get(at).map(|map| (map, entry)))
-                    {
-                        for chunk in map.payload(&entry).chunks_exact(32) {
-                            self.count_reach_work();
-                            if let Some(&raw) = crate::prefix::<32>(chunk) {
-                                self.count_reach_work();
-                                prior_direct.insert(raw, ());
-                            }
-                        }
-                    }
-                }
-                if follow_indexes && !followed.is_empty() {
-                    for root in sets.iter() {
-                        self.count_reach_work();
-                        let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else { continue };
-                        if reach_of(got.tag) == TagReach::Indexes {
-                            for chunk in got.bytes.chunks_exact(32) {
-                                self.count_reach_work();
-                                if let Some(&raw) = crate::prefix::<32>(chunk) {
-                                    self.count_reach_work();
-                                    sets_indexes.insert(raw, ());
-                                }
-                            }
-                        }
-                    }
-                    if self.small_replacement(&followed, &sets_indexes) {
-                        for raw in followed.keys() {
-                            self.count_reach_work();
-                            if sets_indexes.contains_key(raw) {
-                                continue;
-                            }
-                            if let Some((idx_map, idx_entry)) = self.find_in(&[Namespace::LOCAL], &Key(ContentId(*raw)))
-                                .filter(|(_, entry)| reach_of(entry.tag) == TagReach::IndexKeys)
-                                .and_then(|(at, entry)| self.maps.get(at).map(|map| (map, entry)))
-                            {
-                                self.count_reach_work();
-                                visited_indexes.insert(*raw, ());
-                                for key_chunk in idx_map.payload(&idx_entry).chunks_exact(32) {
-                                    self.count_reach_work();
-                                    if let Some(&key_raw) = crate::prefix::<32>(key_chunk) {
-                                        self.count_reach_work();
-                                        prior_diff_keys.insert(key_raw, ());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            for root in sets.iter() {
-                self.count_reach_work();
-                if !prior_direct.contains_key(&root.0.0) {
-                    if let Some(id) = self.find_in(&[Namespace::LOCAL], root).and_then(|(at, _)| reused_id(at)) {
-                        self.count_reach_work();
-                        pending.insert(root.0.0, id);
-                    }
-                }
-                let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], root) else {
-                    return Err(StoreError::RootGone { generation: self.manifest.generation, key: root.0 });
-                };
-                if reach_of(got.tag) == TagReach::Indexes && follow_indexes {
-                    for index_chunk in got.bytes.chunks_exact(32) {
-                        self.count_reach_work();
-                        let Ok(bytes) = <[u8; 32]>::try_from(index_chunk) else { continue };
-                        self.count_reach_work();
-                        sets_indexes.insert(bytes, ());
-                        if followed.contains_key(&bytes) {
-                            // Already followed by an unexpired indexed root in this view: both the
-                            // index record and every key it lists are already live.
-                            pending.remove(&bytes);
-                            continue;
-                        }
-                        if let Some(id) = self.find_in(&[Namespace::LOCAL], &Key(ContentId(bytes)))
-                            .and_then(|(at, _)| reused_id(at))
-                        {
-                            set_index_checks += 1;
-                            // With complete coverage the final join subtracts both
-                            // indexes and their leaves, without looking up each root.
-                            if !certified && !other_followed_loaded {
-                                if set_index_checks <= 32 {
-                                    // Small delta edit: avoid building a 65k-entry hash map by
-                                    // querying `other_roots` via per-root Sidecar + binary search.
-                                    if self.index_in_live_roots(&bytes, &other_roots, trust_corrupt)? {
-                                        self.count_reach_work();
-                                        followed.insert(bytes, ());
-                                        pending.remove(&bytes);
-                                        continue;
-                                    }
-                                } else {
-                                    self.collect_followed_indexes(&other_roots, &mut followed)?;
-                                    other_followed_loaded = true;
-                                }
-                            }
-                            if followed.contains_key(&bytes) {
-                                pending.remove(&bytes);
-                                continue;
-                            }
-                            self.count_reach_work();
-                            pending.insert(bytes, id);
-                        }
-                        self.count_reach_work();
-                        if checked_indexes.insert(bytes, ()).is_some() {
-                            continue;
-                        }
-                        let index = ContentId(bytes);
-                        let Some(held) = self.get_mapped_in(&[Namespace::LOCAL], &Key(index)) else {
-                            return Err(StoreError::IndexGone { generation: self.manifest.generation, root: root.0, index });
-                        };
-                        if reach_of(held.tag) != TagReach::IndexKeys {
-                            return Err(StoreError::NotAnIndex { root: root.0, key: index, tag: held.tag });
-                        }
-                        for key_chunk in held.bytes.chunks_exact(32) {
-                            self.count_reach_work();
-                            let Ok(key_bytes) = <[u8; 32]>::try_from(key_chunk) else { continue };
-                            if prior_diff_keys.contains_key(&key_bytes) || prior_direct.contains_key(&key_bytes) {
-                                continue;
-                            }
-                            if let Some(id) = self.find_in(&self.cfg.reads, &Key(ContentId(key_bytes))).and_then(|(at, _)| reused_id(at)) {
-                                self.count_reach_work();
-                                pending.insert(key_bytes, id);
-                            }
-                        }
-                    }
-                } else if reach_of(got.tag) == TagReach::RootKeys {
-                    for key_chunk in got.bytes.chunks_exact(32) {
-                        self.count_reach_work();
-                        let Ok(bytes) = <[u8; 32]>::try_from(key_chunk) else { continue };
-                        if prior_direct.contains_key(&bytes) || prior_diff_keys.contains_key(&bytes) {
-                            continue;
-                        }
-                        if let Some(id) = self.find_in(&self.cfg.reads, &Key(ContentId(bytes))).and_then(|(at, _)| reused_id(at)) {
-                            self.count_reach_work();
-                            pending.insert(bytes, id);
-                        }
-                    }
-                }
-            }
-            if pending.is_empty() {
+            self.reused_par_collect_prior(prior_roots.as_slice(), sets.as_slice(), flags.follow_indexes, &mut maps)?;
+            self.reused_par_collect_pending(sets.as_slice(), other_roots.as_slice(), staged_ids.as_slice(), flags, &mut maps)?;
+            if maps.pending.is_empty() {
                 return Ok(out);
             }
             for &idx in prior_roots.iter() {
                 self.count_reach_work();
-                self.probe_live_root_par(idx, true, false, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, par)?;
-                if pending.is_empty() {
+                self.probe_live_root_par(idx, true, false, &maps.sets_indexes, &mut maps.visited_indexes, &mut maps.pending, new_sidecars, par)?;
+                if maps.pending.is_empty() {
                     return Ok(out);
                 }
             }
-            // Probe caller-hinted replaced indexes FIRST (e.g., the 8-12 old base-shard page indexes
-            // superseded by a reach delta update), strictly after verifying each hint is genuinely
-            // listed in an unexpired live root so bad hints can never affect soundness.
-            if follow_indexes && !self.replaced_index_hints.is_empty() {
-                for hint in self.replaced_index_hints.iter() {
-                    self.count_reach_work();
-                    let raw = hint.0.0;
-                    if visited_indexes.contains_key(&raw) {
-                        continue;
-                    }
-                    let live = followed.contains_key(&raw)
-                        || self.index_in_live_roots(&raw, &prior_roots, trust_corrupt)?
-                        || (!certified && self.index_in_live_roots(&raw, &other_roots, trust_corrupt)?);
-                    if !live {
-                        continue;
-                    }
-                    self.count_reach_work();
-                    visited_indexes.insert(raw, ());
-                    pending.remove(&raw);
-                    if let Some((idx_map, idx_entry)) = self.find_in(&[Namespace::LOCAL], hint)
-                        .filter(|(_, entry)| reach_of(entry.tag) == TagReach::IndexKeys)
-                        .and_then(|(at, entry)| self.maps.get(at).map(|map| (map, entry)))
-                    {
-                        for key_chunk in idx_map.payload(&idx_entry).chunks_exact(32) {
-                            self.count_reach_work();
-                            let Ok(key_raw) = <[u8; 32]>::try_from(key_chunk) else { continue };
-                            pending.remove(&key_raw);
-                        }
-                    }
-                    if pending.is_empty() {
-                        return Ok(out);
-                    }
-                }
+            let roots = ReusedRoots { prior: prior_roots.as_slice(), other: other_roots.as_slice() };
+            if self.reused_par_probe_hints(roots, flags, &mut maps)? {
+                return Ok(out);
             }
-            if certified {
-                let replacements = self.witness_replacements(edits.iter(), now_ns);
-                let mut claims = Map::<usize, Vec<[u8; 32], &A>, FixedState, &A>::new(MapOpts {
-                    hasher: FixedState, alloc: &self.alloc, capacity: None,
-                });
-                for key in pending.keys() {
-                    self.count_reach_work();
-                    #[cfg(test)]
-                    {
-                        let (lookups, fallback) = self.reverse_probes.get();
-                        self.reverse_probes.set((lookups + 1, fallback));
-                    }
-                    if let Some(idx) = self.candidate_root(key, &replacements, now_ns) {
-                        self.count_reach_work();
-                        claims.entry(idx).or_insert_with(|| Vec::new_in(&self.alloc)).push(*key);
-                    }
-                }
-                for (&idx, keys) in claims.iter() {
-                    self.count_reach_work();
-                    // Isolate each witness. Another root proving a key must
-                    // not mask a forged posting in this frame.
-                    let mut unchecked = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: Some(keys.len()) });
-                    let mut visited = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
-                    for key in keys.iter() {
-                        self.count_reach_work();
-                        unchecked.insert(*key, 0);
-                    }
-                    self.probe_live_root_par(idx, false, false, &sets_indexes, &mut visited, &mut unchecked, new_sidecars, par)?;
-                    if !unchecked.is_empty() {
-                        // This frame cannot certify the query. Bypass all
-                        // filters and conservatively touch any unresolved key.
-                        for (i, root) in self.manifest.roots.iter().enumerate() {
-                            self.count_reach_work();
-                            if root.live_at(now_ns) {
-                                #[cfg(test)]
-                                {
-                                    let (lookups, fallback) = self.reverse_probes.get();
-                                    self.reverse_probes.set((lookups, fallback + 1));
-                                }
-                                self.probe_live_root_par(i, false, false, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, par)?;
-                                if pending.is_empty() {
-                                    return Ok(out);
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    for key in keys.iter() {
-                        self.count_reach_work();
-                        pending.remove(key);
-                    }
-                }
+            if flags.certified && self.reused_par_probe_certified(edits, now_ns, &mut maps, new_sidecars, par)? {
+                return Ok(out);
             }
-            // Probe `other_roots`: check roots with a verified Sidecar match (or non-indexed roots)
-            // first, skipping sidecar-disjoint shards in O(1); then lazily scan & sidecar-index any
-            // remaining unfiltered large shards.
-            let mut unfiltered = CapVec::<usize>::new();
-            for &idx in other_roots.iter() {
-                self.count_reach_work();
-                let Some(root) = self.manifest.roots.get(idx) else { continue };
-                let sidecar_id = self.sidecar.root_digest(&root.key);
-                #[cfg(test)]
-                {
-                    let (lookups, fallback) = self.reverse_probes.get();
-                    self.reverse_probes.set((lookups, fallback + 1));
-                }
-                match self.sidecar.may_contain_any_digest(&sidecar_id, pending.keys(), trust_corrupt) {
-                    Some(false) => continue,
-                    Some(true) => {
-                        self.probe_live_root_par(idx, false, false, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, par)?;
-                        if pending.is_empty() {
-                            return Ok(out);
-                        }
-                    }
-                    None => unfiltered.push(idx),
-                }
+            if self.reused_par_probe_other(other_roots.as_slice(), flags.trust_corrupt, &mut maps, new_sidecars, par)? {
+                return Ok(out);
             }
-            // Probe small / non-indexed unfiltered roots (e.g. `.answer` roots) before large unfiltered
-            // indexed shards so cross-worktree commits find shared answer records without scanning
-            // unfiltered 512-page shards first.
-            let mut large_unfiltered = CapVec::<usize>::new();
-            for &idx in unfiltered.iter() {
-                self.count_reach_work();
-                let Some(root) = self.manifest.roots.get(idx) else { continue };
-                let is_large_indexed = self
-                    .find_in(&[Namespace::LOCAL], &Key(root.key))
-                    .is_some_and(|(_, entry)| reach_of(entry.tag) == TagReach::Indexes && entry.len.widen_to::<usize>() >= Self::ROOT_SIDECAR_MIN_INDEXES * 32);
-                if is_large_indexed {
-                    large_unfiltered.push(idx);
-                } else {
-                    self.probe_live_root_par(idx, false, false, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, par)?;
-                    if pending.is_empty() {
-                        return Ok(out);
-                    }
-                }
-            }
-            for &idx in large_unfiltered.iter() {
-                self.count_reach_work();
-                self.probe_live_root_par(idx, false, true, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, par)?;
-                if pending.is_empty() {
-                    return Ok(out);
-                }
-            }
-            out.reserve(pending.len());
-            for (raw, seg_id) in pending.iter() {
+            out.reserve(maps.pending.len());
+            for (raw, seg_id) in maps.pending.iter() {
                 self.count_reach_work();
                 out.push((*seg_id, ContentId(*raw)));
             }
@@ -16503,6 +16567,44 @@ fn manifest_read(bytes: &[u8], slot: Slot, replay: Option<Chain>, most: u64) -> 
         Err(why @ StoreError::Row { why: RowRefused::TooLong { .. }, .. }) => Err(why),
         Err(StoreError::Manifest { .. } | StoreError::Format { .. } | StoreError::Row { .. }) => Ok(None),
         Err(why) => Err(why),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReusedFlags {
+    certified: bool,
+    follow_indexes: bool,
+    trust_corrupt: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ReusedRoots<'a> {
+    prior: &'a [usize],
+    other: &'a [usize],
+}
+
+struct ReusedMaps<'a, A: Allocator> {
+    pending: Map<[u8; 32], u64, BuildKeyHasher, &'a A>,
+    followed: Map<[u8; 32], (), BuildKeyHasher, &'a A>,
+    sets_indexes: Map<[u8; 32], (), BuildKeyHasher, &'a A>,
+    checked_indexes: Map<[u8; 32], (), BuildKeyHasher, &'a A>,
+    visited_indexes: Map<[u8; 32], (), BuildKeyHasher, &'a A>,
+    prior_direct: Map<[u8; 32], (), BuildKeyHasher, &'a A>,
+    prior_diff_keys: Map<[u8; 32], (), BuildKeyHasher, &'a A>,
+}
+
+impl<'a, A: Allocator> ReusedMaps<'a, A> {
+    fn new(alloc: &'a A) -> Self {
+        let empty = || Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None });
+        Self {
+            pending: Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }),
+            followed: empty(),
+            sets_indexes: empty(),
+            checked_indexes: empty(),
+            visited_indexes: empty(),
+            prior_direct: empty(),
+            prior_diff_keys: empty(),
+        }
     }
 }
 

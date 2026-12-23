@@ -706,7 +706,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 }
             }
         };
-        Ok(Some(self.core.try_mapped_at(map).ok_or(ExtentError::CorruptEnvelope)?.lend_extent(loc, self.core.generation())?))
+        Ok(Some(self.core.try_mapped_at(map).ok_or_else(|| ExtentError::CorruptEnvelope)?.lend_extent(loc, self.core.generation())?))
     }
 
     pub fn core(&self) -> &Plain<A> {

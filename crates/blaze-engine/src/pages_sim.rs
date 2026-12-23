@@ -470,7 +470,7 @@ fn compact_encoding_cannot_certify_a_stale_observation() {
     let mut tasks = crate::TaskTable::new_in(alloc());
     assert!(matches!(
         crate::pages::encode_compact(&kept, &mut tasks, None, alloc()),
-        Err(PagesError::Total { field: "stale compact observation", .. })
+        Err(PagesError::StaleCompact { .. })
     ));
     assert_eq!((tasks.total_slots(), tasks.cell_count()), (0, 0));
     kept.answer.rows.get_mut(&task).require("one row").serial = Gen(1);
@@ -1825,6 +1825,7 @@ fn cold_bloom_skipped_reader_encodes_compact_cleanly() {
     let encoded = crate::pages::encode_compact(&kept, &mut tasks, None, a).require("encode_compact");
     let get = |key| encoded.puts.iter().find(|p| p.0 == key).map(|p| Sealed::hashed(key, &p.1));
     let restored = decode(encoded.root, get, a).require("decode compact");
+    assert_eq!(restored.answer.rows.len(), kept.answer.rows.len());
     let row = restored.answer.rows.get(&reader).require("restored reader");
     assert_eq!(row.reads.len(), 1);
     assert_eq!(row.reads[0].1, v1);

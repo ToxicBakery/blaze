@@ -390,9 +390,10 @@ pub struct CellId {
 
 /// Fold the task hash and both selector words. Probes still compare the full id.
 impl blaze_hash::DigestKey for CellId {
+    #[inline(always)]
     fn digest_word(&self) -> u64 {
         let word = blaze_hash::DigestKey::digest_word(&NameKey(self.of));
-        crate::cell_table::fold_words(word, &self.cell.0)
+        crate::cell_table::fold_words16(word, &self.cell.0)
     }
 }
 
@@ -614,21 +615,31 @@ pub fn by_cell<'a>(name: Name, reads: &[(CellId, ContentId)], alloc: SharedAlloc
         return Err(EngineError::ReadsTooMany { name, count: reads.len() });
     }
     let mut order: SVec<'a, u32> = Vec::try_with_capacity_in(reads.len(), alloc)?;
-    for (at, _) in (0u32..).zip(reads.iter()) {
+    let mut sorted = true;
+    let mut prev: Option<&CellId> = None;
+    for (at, (id, _)) in (0u32..).zip(reads.iter()) {
+        if let Some(last) = prev {
+            if !(last < id) {
+                sorted = false;
+            }
+        }
+        prev = Some(id);
         order.push(at);
     }
-    // A row already in canonical order (strictly ascending: the body writer sorts its distinct
-    // ids once, lane BD4) is its own index: no second sort, and strict order proves no cell twice.
-    if reads.iter().zip(reads.iter().skip(1)).all(|(a, b)| a.0 < b.0) {
+    // A row already in canonical strictly ascending order is its own index.
+    if sorted {
         return Ok(order);
     }
-    let cell = |&at: &u32| read_at(reads, at).map(|&(id, _)| id);
-    order.sort_unstable_by_key(cell);
-    let mut previous = None;
-    for at in order.iter() {
-        let read = cell(at).ok_or(ReaderIndexOverflow::MissingRank(*at))?;
+    order.sort_unstable_by(|&a, &b| {
+        let ca = read_at(reads, a).map(|(id, _)| id);
+        let cb = read_at(reads, b).map(|(id, _)| id);
+        ca.cmp(&cb)
+    });
+    let mut previous: Option<&CellId> = None;
+    for &at in order.iter() {
+        let (read, _) = read_at(reads, at).ok_or(ReaderIndexOverflow::MissingRank(at))?;
         if previous == Some(read) {
-            return Err(EngineError::ReadTwice { name, read });
+            return Err(EngineError::ReadTwice { name, read: *read });
         }
         previous = Some(read);
     }
@@ -1818,9 +1829,14 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     saved: SMap<'a, Phase, SMap<'a, Name, (Task, Cause)>>,
     /// Multiplicity of each file in `saved`, for admission while other files run.
     saved_files: SMap<'a, Name, usize>,
-    /// Cells moved this request, stamped with the length of the append-only entered list.
+    /// Cells moved this request, stamped with the length of the append-only entered list
+    /// and their current digest (`ABSENT` when deleted).
     /// Each nonempty merge extends that list before moving any cells.
-    moved: CellTable<'a, usize>,
+    moved: CellTable<'a, (usize, ContentId)>,
+    /// O(1) pending membership index: `(planned_phase_if_present, wave_count)`.
+    pending_index: Map<NameKey, (Option<Phase>, u32), DigestState, SharedAlloc<'a>>,
+    /// Request-scoped cache of immutable `last.row_exists_if_gen_reads` answers per reader.
+    last_gen_row_exists: Map<NameKey, Option<bool>, DigestState, SharedAlloc<'a>>,
     entered: SVec<'a, Name>,
     /// Where the last filed batch starts in `entered`: [`Engine::merged`].
     merged_from: usize,
@@ -1859,6 +1875,12 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
 }
 
 type Skipped<'a, T> = Set<T, DigestState, SharedAlloc<'a>>;
+
+#[derive(Clone, Copy)]
+enum InlineMode {
+    Exact(bool),
+    PreserveIfUnplanned,
+}
 
 impl<'a, S: Scope, L: LastAnswer> Engine<'a, S, L, Paired<'a>> {
     /// [`Engine::with_index_in`] with the engine's reader index, the columns ([`Paired`]).
@@ -1903,6 +1925,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             saved: BTreeMap::new_in(alloc),
             saved_files: BTreeMap::new_in(alloc),
             moved: CellTable::new_in(alloc),
+            pending_index: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
+            last_gen_row_exists: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
             entered: Vec::new_in(alloc),
             merged_from: 0,
             causes: Vec::new_in(alloc),
@@ -2067,6 +2091,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Err(EngineError::OutOfTurn);
         }
         while let Some((phase, selected)) = self.pending.pop_first() {
+            for &name in selected.iter() {
+                self.untrack_pending(phase, name);
+            }
             if self.enter(phase, selected.iter().copied())? {
                 return Ok(Some(phase));
             }
@@ -2110,8 +2137,42 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         Ok(None)
     }
 
+    fn insert_pending(&mut self, phase: Phase, name: Name, planned_phase: Option<Phase>) {
+        let alloc = self.alloc;
+        let inserted = self.pending.entry(phase).or_insert_with(|| BTreeSet::new_in(alloc)).insert(name);
+        let entry = self.pending_index.entry(NameKey(name)).or_insert((None, 0));
+        if inserted {
+            entry.1 = entry.1.saturating_add(1);
+        }
+        if planned_phase == Some(phase) {
+            entry.0 = Some(phase);
+        }
+    }
+
+    fn untrack_pending(&mut self, phase: Phase, name: Name) {
+        let key = NameKey(name);
+        let remove = if let Some(entry) = self.pending_index.get_mut(&key) {
+            if entry.0 == Some(phase) {
+                entry.0 = None;
+            }
+            entry.1 = entry.1.saturating_sub(1);
+            entry.1 == 0
+        } else {
+            false
+        };
+        if remove {
+            self.pending_index.remove(&key);
+        }
+    }
+
+    fn invalidate_pending_planned(&mut self, name: Name) {
+        if let Some(entry) = self.pending_index.get_mut(&NameKey(name)) {
+            entry.0 = None;
+        }
+    }
+
     fn unsettled(&self, name: Name) -> bool {
-        self.in_flight(name) || self.pending.values().any(|names| names.contains(&name))
+        self.in_flight(name) || self.pending_index.contains_key(&NameKey(name))
     }
 
     fn in_flight(&self, name: Name) -> bool {
@@ -2131,12 +2192,19 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             with alloc = self.alloc.local() { selected.try_extend_from_iter(names.iter().copied().filter(|name| ready(phase, *name, &|producer| self.unsettled(producer))))?; }
             let all = selected.len() == names.len();
             if all {
-                self.pending.remove(&phase);
+                if let Some(removed) = self.pending.remove(&phase) {
+                    for &name in removed.iter() {
+                        self.untrack_pending(phase, name);
+                    }
+                }
             } else if !selected.is_empty() {
                 if let Some(pending) = self.pending.get_mut(&phase) {
                     for name in selected.iter() {
                         pending.remove(name);
                     }
+                }
+                for name in selected.iter() {
+                    self.untrack_pending(phase, *name);
                 }
             }
             if !selected.is_empty() {
@@ -2311,15 +2379,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let Some(cause) = cause else { return Ok(None) };
         if let Cause::ReadMoved { read, .. } = cause {
             if matches!(phase.stage, Stage::Heads | Stage::Bodies) && read.of != name && self.stale_made(read.of)? {
-                let alloc = self.alloc;
                 if self.in_flight(read.of) {
-                    self.pending.entry(phase).or_insert_with(|| BTreeSet::new_in(alloc)).insert(name);
+                    self.insert_pending(phase, name, None);
                     return Ok(None);
                 }
                 if phase.wave >= WAVE_CAP {
                     return Err(EngineError::WaveTooDeep { reader: name, read, wave: phase.wave });
                 }
-                self.pending.entry(Phase::new(phase.stage, phase.wave.saturating_add(1))).or_insert_with(|| BTreeSet::new_in(alloc)).insert(name);
+                self.insert_pending(Phase::new(phase.stage, phase.wave.saturating_add(1)), name, None);
                 return Ok(Some(read.of));
             }
         }
@@ -2418,6 +2485,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 on_candidate(name);
             }
         }
+        self.pending_index.clear();
     }
 
     /// What `name` is to the request now, against the merged state only, without a side effect.
@@ -2679,6 +2747,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             for name in removed_members(&old.names, &names) {
                 self.view.unowe(name);
                 self.planned.remove(&name);
+                self.invalidate_pending_planned(name);
                 with alloc = self.alloc.local() { stack.try_push(name).map_err(|refused| refused.why)?; }
             }
             self.retire_batch(&mut stack, Some(after), None)?;
@@ -2693,6 +2762,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
                 self.view.unowe(*name);
                 self.planned.remove(name);
+                self.invalidate_pending_planned(*name);
                 self.report.retired = self.report.retired.saturating_add(u32::from(self.view.row(*name)?.is_some()));
                 self.remove_row(*name, Some(after))?;
             }
@@ -2700,6 +2770,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let standing = old.standing.as_ref();
         for one in planned.iter() {
             self.planned.insert(one.name, *one);
+            self.invalidate_pending_planned(one.name);
             self.report.grown = self.report.grown.saturating_add(1);
             let key = self.tools.key(one.name, &one.source);
             if !self.view.member_stands_with(by, standing, one.name, key)? {
@@ -2769,6 +2840,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
         }
         self.planned.insert(name, body);
+        self.invalidate_pending_planned(name);
         let count = self.edit_counts.entry(phase).or_insert(0);
         *count = count.saturating_add(1);
         // A matching inline maker can win before or after discovery. Promote
@@ -2856,6 +2928,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             for name in removed_members(&old.names, &names) {
                 self.view.unowe(name);
                 self.planned.remove(&name);
+                self.invalidate_pending_planned(name);
                 with alloc = self.alloc.local() { stack.try_push(name).map_err(|refused| refused.why)?; }
             }
             self.retire_batch(&mut stack, Some(own.phase), None)?;
@@ -2866,12 +2939,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
                 self.view.unowe(*name);
                 self.planned.remove(name);
+                self.invalidate_pending_planned(*name);
                 self.report.retired = self.report.retired.saturating_add(u32::from(self.view.row(*name)?.is_some()));
                 self.remove_row(*name, Some(own.phase))?;
             }
         }
         for one in planned.iter() {
             self.planned.insert(one.name, *one);
+            self.invalidate_pending_planned(one.name);
             // Planned again (no outline): only a task the earlier plan did not hold is new to
             // the edit's counts.
             if outline.is_some() || old.names.binary_search(&one.name).is_err() {
@@ -2900,13 +2975,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.entered.push(file);
             let failed = outline.failed;
             let before_moved = changes.len();
-            let identical = self.apply(own, outline, own.phase, false, &mut changes)?;
+            let identical = self.apply(own, outline, own.phase, InlineMode::Exact(false), &mut changes)?;
             let cells_moved = u32::try_from(changes.len().saturating_sub(before_moved)).unwrap_or(u32::MAX);
             self.count(own, cause, identical, failed, cells_moved);
             for (id, digest) in changes.iter() {
                 self.move_cell(*id, *digest, Some(own.phase))?;
             }
-            self.validate_moved_reads(file)?;
+            let mut unmoved_cache: Option<CellTable<'a, ContentId>> = None;
+            self.validate_moved_reads(file, &mut unmoved_cache)?;
         }
         for one in planned.iter() {
             if one.name == file {
@@ -2945,12 +3021,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             for name in old.iter() {
                 self.view.unowe(*name);
                 self.planned.remove(name);
+                self.invalidate_pending_planned(*name);
             }
             return self.retire_batch(old, self.passed, None);
         }
         for name in old.iter() {
             self.view.unowe(*name);
             self.planned.remove(name);
+            self.invalidate_pending_planned(*name);
             self.report.retired = self.report.retired.saturating_add(u32::from(self.view.row(*name)?.is_some()));
             self.remove_row(*name, self.passed)?;
         }
@@ -3305,10 +3383,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 self.view.owe(task.planned);
             }
             // A made row re-validated as a task stays a made row (invariant 10).
-            let inline = !self.planned.contains_key(&name) && self.view.row(name)?.is_some_and(|row| row.inline);
+            let inline_mode = if self.planned.contains_key(&name) {
+                InlineMode::Exact(false)
+            } else {
+                InlineMode::PreserveIfUnplanned
+            };
             let failed = result.failed;
             let before_moved = changes.len();
-            let identical = self.apply(task.planned, result, phase.unwrap_or(task.planned.phase), inline, &mut changes)?;
+            let identical = self.apply(task.planned, result, phase.unwrap_or(task.planned.phase), inline_mode, &mut changes)?;
             let cells_moved = u32::try_from(changes.len().saturating_sub(before_moved)).unwrap_or(u32::MAX);
             // Right for this request only (invariant 13): owed AFTER `apply`'s `unowe`, so the row
             // made this request keeps its mark.
@@ -3338,7 +3420,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             // A discovery may have promoted this result to a planned body while
             // its maker ran. Keep file ownership regardless of merge order.
             let inline = !self.planned.contains_key(&name);
-            let identical = self.apply(one.planned, one.done, phase.unwrap_or(one.planned.phase), inline, &mut changes)?;
+            let identical = self.apply(one.planned, one.done, phase.unwrap_or(one.planned.phase), InlineMode::Exact(inline), &mut changes)?;
             let cells_moved = u32::try_from(changes.len().saturating_sub(before_moved)).unwrap_or(u32::MAX);
             self.count(one.planned, Cause::Inline, identical, failed, cells_moved);
             // A record whose makers no longer read it is retired at finish.
@@ -3346,15 +3428,21 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 self.orphans.insert(name);
             }
         }
+        self.view.reserve_cells(changes.len())?;
+        self.moved.try_reserve(changes.len())?;
+        let mut queued = (changes.len() > 1).then(|| {
+            Set::new(SetOpts { hasher: DigestState, alloc: self.alloc, capacity: None })
+        });
         for (id, digest) in changes.iter() {
             let mask = match cell_masks.binary_search_by_key(id, |(c, _)| *c) {
                 Ok(at) => Some(cell_masks.get(at).ok_or(EngineError::OutOfTurn)?.1),
                 Err(_) => None,
             };
-            self.move_cell_masked(*id, *digest, mask, phase)?;
+            self.move_cell_masked(*id, *digest, mask, phase, queued.as_mut())?;
         }
+        let mut unmoved_cache: Option<CellTable<'a, ContentId>> = None;
         for &reader in self.merged() {
-            self.validate_moved_reads(reader)?;
+            self.validate_moved_reads(reader, &mut unmoved_cache)?;
         }
         // Count column growth for the actual edits and the seals caused by subsequent queries.
         let index_made = self.index.cost().allocations.saturating_sub(index_before);
@@ -3365,19 +3453,49 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     // An in-flight task may have acquired a read absent from its previous row, so
     // the old reverse index cannot tell us every input to validate. This batch's
     // own moves already visited its new edges (including same-stage waves).
-    fn validate_moved_reads(&self, reader: Name) -> Result<(), EngineError> {
+    fn validate_moved_reads(
+        &self,
+        reader: Name,
+        unmoved_cache: &mut Option<CellTable<'a, ContentId>>,
+    ) -> Result<(), EngineError> {
         let Some(row) = self.view.row_now(reader) else {
             return if self.plant == Plant::FailureNotKept { Ok(()) } else { Err(EngineError::NoResult { name: reader }) };
         };
+        let cold = !self.has_prior_rows && self.plant == Plant::None;
+        let entered_len = self.entered.len();
         for &(read, seen) in row.reads.iter() {
-            if self.moved.get(&read).is_some_and(|&stamp| stamp < self.entered.len())
-                && seen != self.view.digest(&read)
-            {
-                return Err(if self.ready {
-                    EngineError::ReadAfterMerge { reader, read }
-                } else {
-                    EngineError::UnsettledRead { reader, read }
-                });
+            match self.moved.get(&read) {
+                Some(&(stamp, current)) => {
+                    if stamp < entered_len && seen != current {
+                        return Err(if self.ready {
+                            EngineError::ReadAfterMerge { reader, read }
+                        } else {
+                            EngineError::UnsettledRead { reader, read }
+                        });
+                    }
+                }
+                None => {
+                    let current = if cold {
+                        ABSENT
+                    } else {
+                        let cache = unmoved_cache.get_or_insert_with(|| CellTable::new_in(self.alloc));
+                        match cache.get(&read) {
+                            Some(&digest) => digest,
+                            None => {
+                                let digest = self.view.digest(&read);
+                                cache.try_insert(read, digest)?;
+                                digest
+                            }
+                        }
+                    };
+                    if seen != current {
+                        return Err(if self.ready {
+                            EngineError::ReadAfterMerge { reader, read }
+                        } else {
+                            EngineError::UnsettledRead { reader, read }
+                        });
+                    }
+                }
             }
         }
         Ok(())
@@ -3497,8 +3615,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
             at = Phase::new(phase.stage, phase.wave.saturating_add(1));
         }
-        let alloc = self.alloc;
-        self.pending.entry(at).or_insert_with(|| BTreeSet::new_in(alloc)).insert(planned.name);
+        self.insert_pending(at, planned.name, (at == planned.phase).then_some(at));
         Ok(())
     }
 
@@ -3540,7 +3657,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         mut batch: Option<&mut ReaderBatch<'a>>,
     ) -> Result<(), EngineError> {
         for &id in cells {
-            self.readers_of_masked(id, None, moved_in, batch.as_deref_mut())?;
+            self.readers_of_masked(id, None, moved_in, batch.as_deref_mut(), None)?;
         }
         Ok(())
     }
@@ -3551,6 +3668,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         mask: Option<u128>,
         moved_in: Option<Phase>,
         mut batch: Option<&mut ReaderBatch<'a>>,
+        mut queued_readers: Option<&mut Set<NameKey, DigestState, SharedAlloc<'a>>>,
     ) -> Result<(), EngineError> {
         self.clear_bloom_skipped_for_cell(id);
         let mut readers = guard_column(replace_linear(&mut self.scratch.names, CapVec::new()), self.alloc.local());
@@ -3625,7 +3743,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 let saw = self.view.saw_batch(*reader, row, &saw_cell, &mut self.report.settle.compared)?;
                 (saw, Some((row, queued)))
             } else {
-                let (saw, compared) = self.view.saw_prepared(*reader, &saw_cell)?;
+                let (saw, compared) = self.view.saw_prepared_cached(*reader, &saw_cell, &mut self.last_gen_row_exists)?;
                 self.report.settle.compared = self.report.settle.compared.saturating_add(u64::from(compared));
                 (saw, None)
             };
@@ -3662,6 +3780,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     BatchRow::Made { plan, .. } => self.planned.get(reader).copied().or_else(|| self.view.owed(*reader)).or(Some(*plan)),
                 }
             } else {
+                if let Some(phase) = moved_in {
+                    if self.pending_index.get(&NameKey(*reader)).and_then(|(planned, _)| *planned).is_some_and(|p| p > phase) {
+                        continue;
+                    }
+                }
+                if queued_readers.as_deref_mut().is_some_and(|seen| !seen.insert(NameKey(*reader))) {
+                    continue;
+                }
                 self.planned_of(*reader)?
             };
             if let Some(planned) = plan {
@@ -3701,14 +3827,21 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
 
     /// A cell's digest changed (or it went): recorded, owed, and its readers made candidates.
     fn move_cell(&mut self, id: CellId, digest: Option<ContentId>, phase: Option<Phase>) -> Result<(), EngineError> {
-        self.move_cell_masked(id, digest, None, phase)
+        self.move_cell_masked(id, digest, None, phase, None)
     }
 
     /// Like [`Engine::move_cell`], with an optional 128-bit Bloom wake mask (`Buffer::cell_masks`).
-    fn move_cell_masked(&mut self, id: CellId, digest: Option<ContentId>, mask: Option<u128>, phase: Option<Phase>) -> Result<(), EngineError> {
+    fn move_cell_masked(
+        &mut self,
+        id: CellId,
+        digest: Option<ContentId>,
+        mask: Option<u128>,
+        phase: Option<Phase>,
+        queued_readers: Option<&mut Set<NameKey, DigestState, SharedAlloc<'a>>>,
+    ) -> Result<(), EngineError> {
         self.view.set_cell(id, digest);
-        self.moved.insert(id, self.entered.len());
-        self.readers_of_masked(id, mask, phase, None)
+        self.moved.insert(id, (self.entered.len(), digest.unwrap_or(ABSENT)));
+        self.readers_of_masked(id, mask, phase, None, queued_readers)
     }
 
     /// Two-phase batch retirement (`self.plant == Plant::None`): detaches every retired row and
@@ -3757,6 +3890,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     self.view.unowe(*one);
                     if self.planned.get(one).is_some_and(|p| p.file == name) {
                         self.planned.remove(one);
+                        self.invalidate_pending_planned(*one);
                     }
                     with alloc = self.alloc.local() { stack.try_push(*one).map_err(|refused| refused.why)?; }
                 }
@@ -3781,7 +3915,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         retired_cells.dedup();
         for &id in retired_cells.iter() {
             self.view.set_cell(id, None);
-            self.moved.insert(id, self.entered.len());
+            self.moved.insert(id, (self.entered.len(), ABSENT));
         }
         for &id in owed {
             if !self.moved.contains_key(&id) {
@@ -3814,6 +3948,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 for one in grown.iter() {
                     self.view.unowe(*one);
                     self.planned.remove(one);
+                    self.invalidate_pending_planned(*one);
                     self.report.retired = self.report.retired.saturating_add(u32::from(self.view.row(*one)?.is_some()));
                     with alloc = self.alloc.local() { stack.try_push(*one).map_err(|refused| refused.why)?; }
                 }
@@ -3831,17 +3966,47 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         Ok(())
     }
 
+    fn unread_checked(&mut self, id: CellId, reader: Name, prev_of: &mut Option<Name>) -> Result<(), EngineError> {
+        self.index.try_write(id, reader, false)?;
+        if id.of != reader && *prev_of != Some(id.of) {
+            *prev_of = Some(id.of);
+            // A made record that lost a reader may have none left (invariant 10).
+            if self.view.row(id.of)?.is_some_and(|row| row.inline) {
+                self.orphans.insert(id.of);
+            }
+        }
+        Ok(())
+    }
+
+    fn note_unread_orphans(&mut self, reader: Name, old: &[CellId]) -> Result<(), EngineError> {
+        let mut prev_of: Option<Name> = None;
+        for id in old.iter() {
+            if id.of != reader && prev_of != Some(id.of) {
+                prev_of = Some(id.of);
+                if self.view.row(id.of)?.is_some_and(|row| row.inline) {
+                    self.orphans.insert(id.of);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Update the reverse index from the two sets of selectors. The forward observations
     /// retain both their order and their digests. Only the detached old list is scratch.
     fn replace_reads(&mut self, reader: Name, old: &mut [CellId], reads: &[(CellId, ContentId)], order: &[u32]) -> Result<(), EngineError> {
-        if old.is_empty() || reads.is_empty() || self.plant == Plant::RewriteAllMemberships {
-            self.index.reserve(old.len().saturating_add(reads.len()))?;
-            for &id in old.iter() {
-                self.unread(id, reader)?;
-            }
-            for &(id, _) in reads {
-                self.index.try_write(id, reader, true)?;
-            }
+        if old.is_empty() && self.plant != Plant::RewriteAllMemberships {
+            self.index.try_write_seen_batch(reader, reads, true)?;
+            return Ok(());
+        }
+        if reads.is_empty() && self.plant != Plant::RewriteAllMemberships {
+            self.index.try_write_reader_batch(reader, old, false)?;
+            self.note_unread_orphans(reader, old)?;
+            return Ok(());
+        }
+        if self.plant == Plant::RewriteAllMemberships {
+            self.index.try_write_reader_batch(reader, old, false)?;
+            self.note_unread_orphans(reader, old)?;
+            self.index.try_write_seen_batch(reader, reads, true)?;
             return Ok(());
         }
         if old.iter().copied().eq(reads.iter().map(|&(id, _)| id)) {
@@ -3851,11 +4016,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let cell = |at: u32| read_at(reads, at).map(|&(id, _)| id).ok_or(ReaderIndexOverflow::MissingRank(at));
         let mut old = old.iter().copied().peekable();
         let mut new = order.iter().copied().peekable();
+        let mut prev_unread_of: Option<Name> = None;
         while let (Some(&before), Some(&at)) = (old.peek(), new.peek()) {
             let now = cell(at)?;
             match before.cmp(&now) {
                 core::cmp::Ordering::Less => {
-                    self.unread(before, reader)?;
+                    self.unread_checked(before, reader, &mut prev_unread_of)?;
                     let _ = old.next();
                 }
                 core::cmp::Ordering::Greater => {
@@ -3870,7 +4036,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         self.index.reserve(old.len().saturating_add(new.len()))?;
         for id in old {
-            self.unread(id, reader)?;
+            self.unread_checked(id, reader, &mut prev_unread_of)?;
         }
         for at in new {
             self.index.try_write(cell(at)?, reader, true)?;
@@ -3881,7 +4047,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// Applies one result; true when it came out the same bytes as the task's last row (`out`
     /// equal), a wasted entry. Its defined cells that moved are pushed on `moved`, for the merge
     /// to move once the phase's rows are all in.
-    fn apply(&mut self, planned: Planned, mut done: Done<'a>, phase: Phase, inline: bool, moved: &mut CapVec<(CellId, Option<ContentId>)>) -> Result<bool, EngineError> {
+    fn apply(&mut self, planned: Planned, mut done: Done<'a>, phase: Phase, inline_mode: InlineMode, moved: &mut CapVec<(CellId, Option<ContentId>)>) -> Result<bool, EngineError> {
         let name = planned.name;
         // The two-way diff below must see each selector exactly once in ascending order.
         if !done.defines.iter().zip(done.defines.iter().skip(1)).all(|(a, b)| a.0 < b.0) {
@@ -3893,16 +4059,21 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         // Refuse excessive or duplicate reads before changing the row or its owed mark.
         let alloc = self.alloc;
         let by_cell = by_cell(name, &done.reads, alloc)?;
-        let identical = self.view.row(name)?.is_some_and(|old| old.out == done.out);
         if done.failed {
             self.report.failed = self.report.failed.saturating_add(1);
             if self.plant == Plant::FailureNotKept {
+                let identical = self.view.row(name)?.is_some_and(|old| old.out == done.out);
                 self.view.owe(planned);
                 return self.remove_row(name, Some(phase)).map(|()| identical);
             }
         }
         self.view.unowe(name);
         let mut old = self.view.take_row(name)?;
+        let identical = old.as_ref().is_some_and(|old| old.facts.out == done.out);
+        let inline = match inline_mode {
+            InlineMode::Exact(value) => value,
+            InlineMode::PreserveIfUnplanned => old.as_ref().is_some_and(|old| old.facts.inline),
+        };
         self.clear_bloom_skipped_for_reader(name);
         let old_reads = old.as_mut().map(|row| row.reads.as_mut_slice()).unwrap_or(&mut []);
         self.replace_reads(name, old_reads, &done.reads, &by_cell)?;
@@ -4099,8 +4270,9 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
         }
         // A Bloom-masked wake proved each skipped reader is unaffected by the cell's new
-        // digest. Refresh observed digests on rows put in this request so compact BEP9
-        // write does not reject a settled Bloom-skipped edge as stale.
+        // digest. Refresh observed digests on rows put in this request, and keep `id` owed if
+        // an untouched prior row was skipped on a deletion to `ABSENT`, so compact BEP9 encode
+        // never sees a stale observation with `Gen(0) <= row.serial`.
         if !self.bloom_skipped_by_cell.is_empty() {
             for (id, readers) in self.bloom_skipped_by_cell.iter() {
                 if self.view.is_owed_cell(id) {
@@ -4110,6 +4282,9 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 for &NameKey(reader) in readers.iter() {
                     if self.view.row_now(reader).is_some_and(|row| row.serial == self.serial) {
                         self.view.refresh_bloom_skipped_read(reader, *id, digest);
+                    } else if digest == ABSENT {
+                        self.view.owe_cell(*id, self.serial);
+                        break;
                     }
                 }
             }

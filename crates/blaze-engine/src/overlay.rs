@@ -1335,12 +1335,14 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// Puts `name`'s row as this request made it; its stale reads of counted cells join the
     /// counts (the module's "Stale counts").
     pub fn put_row(&mut self, name: Name, row: Row<'a>) {
-        for (id, seen) in row.reads.iter() {
-            if self.stale.contains_key(id) && *seen != self.digest(id) {
-                if let Some(count) = self.stale.get_mut(id) {
-                    match count.checked_add(1) {
-                        Some(next) => *count = next,
-                        None => self.refused.store(true, Ordering::Relaxed),
+        if !self.stale.is_empty() {
+            for (id, seen) in row.reads.iter() {
+                if self.stale.contains_key(id) && *seen != self.digest(id) {
+                    if let Some(count) = self.stale.get_mut(id) {
+                        match count.checked_add(1) {
+                            Some(next) => *count = next,
+                            None => self.refused.store(true, Ordering::Relaxed),
+                        }
                     }
                 }
             }
@@ -1597,6 +1599,46 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                 return Ok((exists.then_some(false), 0));
             }
         }
+        self.saw_prepared_last(task, cell, linear)
+    }
+
+    /// [`Self::saw_prepared`] with a request-scoped cache of immutable `last.row_exists_if_gen_reads`.
+    /// Each prior reader hits `StoredPages` at most once across all moved cells and waves.
+    pub(crate) fn saw_prepared_cached(
+        &self,
+        reader: Name,
+        cell: &SawCell<L::Cell>,
+        gen_row_exists: &mut Map<NameKey, Option<bool>, DigestState, SharedAlloc<'a>>,
+    ) -> Result<(Option<bool>, u32), EngineError> {
+        let linear = self.plant == Plant::LinearSaw;
+        if let Some(slot) = self.work.rows.get(&reader) {
+            let Some(row) = slot else { return Ok((None, 0)) };
+            let (seen, compared) = match linear {
+                true => walked(row.reads.iter().map(|(read, seen)| (*read, *seen)), |read| *read == cell.id),
+                false => row.try_read_of(&cell.id)?,
+            };
+            return Ok((Some(seen == Some(cell.now)), compared));
+        }
+        let Some(task) = self.last.task(&reader) else { return Ok((None, 0)) };
+        if !linear && cell.moved_now && self.plant != Plant::GenSawIgnoresRequest {
+            let key = NameKey(reader);
+            let cached = match gen_row_exists.get(&key) {
+                Some(&exists) => exists,
+                None => {
+                    let exists = self.last.row_exists_if_gen_reads(task)?;
+                    gen_row_exists.try_reserve(1)?;
+                    gen_row_exists.insert(key, exists);
+                    exists
+                }
+            };
+            if let Some(exists) = cached {
+                return Ok((exists.then_some(false), 0));
+            }
+        }
+        self.saw_prepared_last(task, cell, linear)
+    }
+
+    fn saw_prepared_last(&self, task: L::Task, cell: &SawCell<L::Cell>, linear: bool) -> Result<(Option<bool>, u32), EngineError> {
         if !linear {
             let Some(last_cell) = cell.last_cell else {
                 return Ok((self.last_facts(task)?.map(|_| false), 0));
@@ -1675,6 +1717,12 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// Whether this request explicitly tombstoned `id` (`None` in `work.cells`).
     pub(crate) fn cell_tombstoned(&self, id: &CellId) -> bool {
         self.work.cells.get(id).is_some_and(Option::is_none)
+    }
+
+    /// Reserve space in the working cell table before a bulk merge.
+    pub(crate) fn reserve_cells(&mut self, additional: usize) -> Result<(), EngineError> {
+        self.work.cells.try_reserve(additional)?;
+        Ok(())
     }
 
     /// The cell moved this request: to `digest`, or to absent.
