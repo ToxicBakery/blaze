@@ -2709,10 +2709,15 @@ pub(crate) fn check_misel_subset(
                         }
                     }
                 });
-                let ok = (name == b"blaze.prefetch.r1"
+                let prefetch_ok = (name == b"blaze.prefetch.r1"
                     && args.len() == 1
                     && res_ty == Ty::NONE
                     && args.iter().next().is_some_and(|ptr| view.ty(ptr) == Ty::PTR))
+                    || (name == b"llvm.prefetch.p0"
+                        && args.len() == 4
+                        && res_ty == Ty::NONE
+                        && args.iter().next().is_some_and(|ptr| view.ty(ptr) == Ty::PTR));
+                let ok = prefetch_ok
                     || crc32_ok
                     || sha256_ok
                     || sme2_ok
@@ -10726,7 +10731,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     ) -> Result<(), TierError> {
         let name = self.view.intrinsic_name(intr_id);
         let mut it = args.iter();
-        if name == b"blaze.prefetch.r1" {
+        if name == b"blaze.prefetch.r1" || name == b"llvm.prefetch.p0" {
             if let Some(ptr_val) = it.next() {
                 let ptr_reg = self.get_val(ptr_val, false);
                 self.push_op(MOp::Prfm { base: ptr_reg, imm12: 0 }, MInstFlags::MEM_READ);

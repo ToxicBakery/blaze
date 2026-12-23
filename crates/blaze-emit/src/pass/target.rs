@@ -81,6 +81,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let mut o = self.view.operands(inst);
         let name = self.view.intrinsic_name(o.intrinsic());
         let args = o.values();
+        if (name == b"llvm.prefetch.p0" && args.len() == 4)
+            || (name == b"blaze.prefetch.r1" && args.len() == 1)
+        {
+            return Ok(());
+        }
         if name == b"blaze.va_start" {
             if !args.is_empty() {
                 return Err(unsupported(inst, op, "`blaze.va_start` with arguments"));

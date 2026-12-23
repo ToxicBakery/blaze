@@ -1907,6 +1907,14 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 target::build_pause(builder);
                 IntrinsicValue::None
             }
+            Target::Prefetch => {
+                arity(4)?;
+                target::build_prefetch(builder, scalar(0)?, scalar(1)?, scalar(2)?, scalar(3)?).map_err(|error| {
+                    self.failure = Some(error);
+                    refuse("prefetch operand types")
+                })?;
+                IntrinsicValue::None
+            }
             Target::X86Xgetbv => {
                 arity(1)?;
                 let value = target::build_xgetbv(builder, scalar(0)?).map_err(|error| {

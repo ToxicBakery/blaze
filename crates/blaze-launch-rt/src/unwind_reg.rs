@@ -151,8 +151,12 @@ impl core::error::Error for RegError {}
 pub fn eh_bytes(record: &Emitted<'_>, at: Placed, out: &mut cap::Vec<u8>) -> Result<Made, RegError> using alloc: Alloc<'_> {
     let len = record.code.len();
     let code_len = u32::try_from(len).map_err(|_| RegError::CodeTooLarge { len })?;
-    let of_rows = if record.is_x86_64 { unwind::of_rows_x86_64 } else { unwind::of_rows };
-    let rows = of_rows(record.unwind_frame, record.unwind.as_slice(), code_len).map_err(RegError::Rows)?;
+    let rows = if record.is_x86_64 {
+        unwind::of_rows_x86_64(record.unwind_frame, record.unwind.as_slice(), code_len)
+    } else {
+        unwind::of_rows(record.unwind_frame, record.unwind.as_slice(), code_len)
+    }
+    .map_err(RegError::Rows)?;
     let entry = eh::entry(&rows, at, &mut (&mut *out, alloc)).map_err(RegError::Eh)?;
     let eh_len = crate::wide(entry.lsda.unwrap_or(out.len()));
     Ok(Made { entry, eh_len })

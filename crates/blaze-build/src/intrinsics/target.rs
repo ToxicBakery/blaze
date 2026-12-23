@@ -95,11 +95,14 @@ pub enum Target {
     X86Pshufb256,
     /// `llvm.x86.sse2.pmulhu.w`: eight-lane unsigned 16-bit high multiply (`fn(u16x8, u16x8) -> u16x8`).
     X86Pmulhuw128,
+    /// `llvm.prefetch.p0` / `llvm.prefetch`: hardware cache prefetch hint
+    /// (`fn(*const i8, i32, i32, i32)`; core's `core::arch::x86::_mm_prefetch`).
+    Prefetch,
 }
 
 /// Every barrier, hint, and standalone x86 target intrinsic in declaration order (the float, NEON,
 /// SHA3, SHA2, CRC32 and PMULL families live in their own submodules).
-pub const ALL: [Target; 9] = [
+pub const ALL: [Target; 10] = [
     Target::Aarch64Isb,
     Target::Aarch64Dmb,
     Target::Aarch64Dsb,
@@ -109,6 +112,7 @@ pub const ALL: [Target; 9] = [
     Target::X86Pshufb128,
     Target::X86Pshufb256,
     Target::X86Pmulhuw128,
+    Target::Prefetch,
 ];
 
 /// The most bytes of an unknown name [`UnknownTarget`] keeps.
@@ -179,6 +183,9 @@ pub fn named(link_name: &str) -> Result<Target, UnknownTarget> {
     if let Some(f) = pmull::named(link_name) {
         return Ok(Target::Pmull(f));
     }
+    if link_name == "llvm.prefetch" {
+        return Ok(Target::Prefetch);
+    }
     ALL.iter().copied().find(|t| t.link_name() == link_name).ok_or_else(|| UnknownTarget::of(link_name))
 }
 
@@ -195,6 +202,7 @@ impl Target {
             Target::X86Pshufb128 => "llvm.x86.ssse3.pshuf.b.128",
             Target::X86Pshufb256 => "llvm.x86.avx2.pshuf.b",
             Target::X86Pmulhuw128 => "llvm.x86.sse2.pmulhu.w",
+            Target::Prefetch => "llvm.prefetch.p0",
             Target::Float(call) => call.link_name(),
             Target::Neon(call) => call.link_name(),
             Target::Sha3(call) => call.link_name(),
@@ -238,6 +246,9 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, t: Target,
         Target::X86Pmulhuw128 => {
             return Err(BuildError::Target { target: t, expr: None, why: "`pmulhuw` built as a barrier with an immediate (a build bug)" });
         }
+        Target::Prefetch => {
+            return Err(BuildError::Target { target: t, expr: None, why: "`prefetch` built as a barrier with an immediate (a build bug)" });
+        }
         Target::Aarch64Isb | Target::Aarch64Dmb | Target::Aarch64Dsb | Target::Aarch64Hint => {}
     }
     // `ty` answers `Ty::NONE` for a value past the function's, so the index below is in range
@@ -261,6 +272,32 @@ pub fn build_pause<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
     let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
     let id = b.intrinsic(Target::X86Pause.link_name(), sig);
     b.target_intrinsic(id, &[]);
+}
+
+/// Builds `llvm.prefetch.p0`: declared once per function as `fn(ptr, i32, i32, i32)` in
+/// `Conv::C`, then a `target_intrinsic` with no result.
+pub fn build_prefetch<A: Allocator + Clone, S: Sink<A>>(
+    b: &mut Builder<A, S>,
+    ptr: Value,
+    rw: Value,
+    loc: Value,
+    cache_ty: Value,
+) -> Result<(), BuildError> {
+    if b.ty(ptr) != Ty::PTR {
+        return Err(BuildError::Target { target: Target::Prefetch, expr: None, why: "a `prefetch` address that is not a pointer" });
+    }
+    if b.ty(rw) != Ty::I32 || b.ty(loc) != Ty::I32 || b.ty(cache_ty) != Ty::I32 {
+        return Err(BuildError::Target { target: Target::Prefetch, expr: None, why: "a `prefetch` hint argument that is not an `i32`" });
+    }
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::PTR), Param::of(Ty::I32), Param::of(Ty::I32), Param::of(Ty::I32)],
+        &[],
+    );
+    let id = b.intrinsic(Target::Prefetch.link_name(), sig);
+    b.target_intrinsic(id, &[ptr, rw, loc, cache_ty]);
+    Ok(())
 }
 
 /// Builds `llvm.x86.xgetbv`: declared once per function as `fn(i32) -> i64` in `Conv::C`, then a

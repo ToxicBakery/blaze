@@ -5941,9 +5941,11 @@ fn load_library<S: RecordFiles, B: Bind>(mode: &mut RunMode<'_>, source: &S, mem
 }
 
 /// Symbols whose runtime semantics depend on a single consistent `__dso_handle` across the run.
-const DSO_BOUND_NAMES: [&str; 5] = ["__dso_handle", "pthread_atfork", "__pthread_atfork", "atexit", "at_quick_exit"];
+pub const DSO_BOUND_NAMES: [&str; 5] = ["__dso_handle", "pthread_atfork", "__pthread_atfork", "atexit", "at_quick_exit"];
 
-fn is_dso_bound_symbol(name: &str) -> bool {
+/// Returns true when `name` requires a guest native library load under `NativeStart::Lazy`
+/// so every caller sees one consistent `__dso_handle`.
+pub fn is_dso_bound_symbol(name: &str) -> bool {
     DSO_BOUND_NAMES.contains(&name)
 }
 

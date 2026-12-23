@@ -893,3 +893,35 @@ fn await_result_temp_borrowed_across_second_await_uses_result_role() {
     let laid = Laid::new((0, 0), &saved, 2, StatePlant::None);
     assert_ran(run_laid(&w, &progs, Script::Complete, Some(&laid)), Ran { value: 4, polls: 5, drops: 0, made: 2 });
 }
+
+#[test]
+fn match_scrutinee_consumed_subexpr_temp_does_not_cross_suspend() {
+    let mut w = open_world();
+    let item = async_fn(&mut w, "match_scrutinee_temp", "match_scrutinee_temp_future");
+    w.fx.finish();
+    let mut b = async_body();
+    let lits = StdVec::new();
+    // match sum_big(mk_big()) { v => { let w = twice().await; v + w } }
+    let mk_p = b.path(&["mk_big"]);
+    let mk_c = b.call(mk_p, &[]);
+    let sum_p = b.path(&["sum_big"]);
+    let scrutinee = b.call(sum_p, &[mk_c]);
+    let v = b.bind("v");
+    let awaited = call_await(&mut b, "twice");
+    let (s0, wv) = let_u64(&mut b, "w", awaited);
+    let vl = b.local(v);
+    let wl = b.local(wv);
+    let total = bin(&mut b, BinOp::Add, vl, wl);
+    let arm_body = b.block(&[s0], Some(total));
+    let matched = b.match_(scrutinee, &[(v, arm_body)]);
+    let body = b.block(&[], Some(matched));
+    let root = b.async_block(body, Capture::Move);
+    let progs = [Prog { item, b: &b, root, lits: &lits }];
+    // Only `v` and `awaited` cross the suspension, not the consumed `mk_big()` temp.
+    let saved = [
+        (Identity::Binding(v), (8, 3), false),
+        (Identity::Temp(awaited, Role::Awaitee), (16, 3), false),
+    ];
+    let laid = Laid::new((0, 0), &saved, 1, StatePlant::None);
+    assert_ran(run_laid(&w, &progs, Script::Complete, Some(&laid)), Ran { value: 42, polls: 3, drops: 0, made: 1 });
+}

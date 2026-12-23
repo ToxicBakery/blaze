@@ -1377,11 +1377,17 @@ pub fn avx2_vpshufb(buf: &mut cap::Vec<u8>, l256: bool, dst: XReg, tbl: XReg, id
     buf.extend_from_slice(&[0x00, modrm(3, dst, idx)]);
 }
 
-/// `prefetcht0 [base + disp]` (`[REX] 0F 18 /1`): L1 temporal cache prefetch.
-pub fn prefetcht0(buf: &mut cap::Vec<u8>, base: XReg, disp: i32) using alloc: Alloc<'_> {
+/// `prefetch{nta,t0,t1,t2} [base + disp]` (`[REX] 0F 18 /reg_ext`): hardware cache prefetch.
+/// `reg_ext`: `0` = `prefetchnta`, `1` = `prefetcht0`, `2` = `prefetcht1`, `3` = `prefetcht2`.
+pub fn prefetch_hint(buf: &mut cap::Vec<u8>, reg_ext: u8, base: XReg, disp: i32) using alloc: Alloc<'_> {
     emit_rex(&mut (&mut *buf, alloc), false, 0, 0, base);
     buf.extend_from_slice(&[0x0f, 0x18]);
-    emit_mem_base_disp(&mut (&mut *buf, alloc), 1, base, disp);
+    emit_mem_base_disp(&mut (&mut *buf, alloc), reg_ext & 3, base, disp);
+}
+
+/// `prefetcht0 [base + disp]` (`[REX] 0F 18 /1`): L1 temporal cache prefetch.
+pub fn prefetcht0(buf: &mut cap::Vec<u8>, base: XReg, disp: i32) using alloc: Alloc<'_> {
+    prefetch_hint(buf, 1, base, disp);
 }
 
 /// AVX2 `vpshufb xmm_dst, xmm_src, xmm_mask` (`VEX.128.66.0F38.WIG 00 /r`): 16-byte parallel LUT.

@@ -1659,6 +1659,14 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             } else if name == b"blaze.prefetch.r1" && argc == 1 && ty == Ty::NONE {
                 let arg_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)));
                 is_supported_x64_scalar(arg_ty) && is_fp_ty(arg_ty).is_none() && arg_ty != Ty::NONE
+            } else if name == b"llvm.prefetch.p0" && argc == 4 && ty == Ty::NONE {
+                let arg0 = ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)));
+                is_supported_x64_scalar(arg0)
+                    && is_fp_ty(arg0).is_none()
+                    && arg0 != Ty::NONE
+                    && ty_at(view.tys, to_idx(at_u32(view.extra, at + 3))) == Ty::I32
+                    && ty_at(view.tys, to_idx(at_u32(view.extra, at + 4))) == Ty::I32
+                    && ty_at(view.tys, to_idx(at_u32(view.extra, at + 5))) == Ty::I32
             } else if name == b"blaze.va_start_sysv64" && argc == 1 && ty == Ty::NONE {
                 ty_at(view.tys, to_idx(at_u32(view.extra, at + 2))) == Ty::PTR
             } else {
@@ -4335,11 +4343,11 @@ fn emit_x64_body<'a>(
         return Err(FRAME_OVERFLOW);
     };
     let needs_realign = stack_align > 16;
-    if needs_realign && (has_dyn_alloca || has_landing || va_save_at.is_some()) {
+    if needs_realign && (has_dyn_alloca || va_save_at.is_some()) {
         return Err(TierError::Refused {
             tier: TIER,
             inst: None,
-            what: "x86-64 over-aligned slot combined with dyn alloca, landing pad, or varargs",
+            what: "x86-64 over-aligned slot combined with dyn alloca or varargs",
         });
     }
     let mut needs_frame = has_calls || has_landing || has_dyn_alloca || needs_realign || !saved_cs.is_empty() || !saved_cs_xmm.is_empty() || raw_frame > 0 || has_incoming_stack_args;
@@ -9481,6 +9489,18 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         let ptr_v = at_u32(view.extra, at + 2);
                         let rptr = ctx.load_gpr(&mut code.0, ptr_v, R10)?;
                         x64::prefetcht0(&mut code.0, rptr, 0);
+                    } else if name == b"llvm.prefetch.p0" {
+                        let ptr_v = at_u32(view.extra, at + 2);
+                        let loc_v = at_u32(view.extra, at + 4);
+                        let rptr = ctx.load_gpr(&mut code.0, ptr_v, R10)?;
+                        // LLVM locality: 0 = NTA (/0), 1 = T2 (/3), 2 = T1 (/2), 3 = T0 (/1).
+                        let reg_ext = match at_opt(const_u64, to_idx(loc_v)) {
+                            Some(0) => 0u8,
+                            Some(1) => 3u8,
+                            Some(2) => 2u8,
+                            Some(_) | None => 1u8,
+                        };
+                        x64::prefetch_hint(&mut code.0, reg_ext, rptr, 0);
                     } else if name == b"blaze.va_start_sysv64" {
                         let va = ctx.va_start.as_ref().ok_or(TierError::Refused {
                             tier: TIER,
@@ -10225,6 +10245,37 @@ mod tests {
             emitted.code.as_slice()
         );
         assert_eq!(emitted.code.as_slice(), &[0x0f, 0x18, 0x0f, 0xc3]);
+    }
+
+    #[test]
+    fn emits_prefetch_hints_for_llvm_prefetch_p0() {
+        let alloc = test_alloc();
+        for (loc, modrm) in [(0u64, 0x07u8), (1, 0x1f), (2, 0x17), (3, 0x0f)] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let p = b.param(Ty::PTR);
+            let rw = b.iconst(Ty::I32, 0);
+            let lv = b.iconst(Ty::I32, loc);
+            let ty = b.iconst(Ty::I32, 1);
+            let pf_sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::I32), Param::of(Ty::I32), Param::of(Ty::I32)],
+                &[],
+            );
+            let pf_id = b.intrinsic("llvm.prefetch.p0", pf_sig);
+            b.target_intrinsic(pf_id, &[p, rw, lv, ty]);
+            b.ret(&[]);
+            let func = must_ok_msg(b.finish_checked(), "llvm.prefetch.p0 LIR builds");
+            let emitted = must_ok_msg(
+                emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc),
+                "llvm.prefetch.p0 emits on x86-64",
+            );
+            assert_eq!(emitted.code.as_slice(), &[0x0f, 0x18, modrm, 0xc3]);
+        }
     }
 
     #[test]
@@ -12752,6 +12803,52 @@ mod tests {
         // Live values `n` and `bias` cross the inner-loop call and must save callee-saved GPRs!
         let unwind = must_some_msg(em.unwind_frame, "nested loop with call must emit unwind frame");
         assert_ne!(unwind.x_pairs, 0, "values live across loop call must allocate callee-saved GPRs");
+        assert!(blaze_tier::record::seal(em).is_ok());
+    }
+
+    #[test]
+    fn over_aligned_slot_with_cleanup_landing_pad_emits_realigned_frame_and_unwind_rows() {
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let callee_sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+        let callee = b.reference(RefKind::Func, 0);
+        // 64-byte aligned stack slot (align exponent 6 -> 64B > 16B).
+        let slot = b.slot(64, 6, SlotKind::Temp);
+        let entry = b.create_block(BlockKind::Normal);
+        let normal = b.create_block(BlockKind::Normal);
+        let unwind = b.create_block(BlockKind::Cleanup);
+
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let addr = b.slot_addr(slot);
+        b.store(Flags::NONE, x, addr, 0, MemAttrs::aligned(3));
+        let res = b.invoke(Flags::NONE, callee, callee_sig, &[addr], normal, unwind);
+
+        b.begin(normal);
+        let sum = b.binary(Op::Add, Flags::NONE, res, x);
+        b.ret(&[sum]);
+
+        b.begin(unwind);
+        let exc = b.param(Ty::PTR);
+        let _ = b.call(Flags::NONE, callee, callee_sig, &[addr]);
+        b.resume(exc);
+
+        let func = must_ok_msg(b.finish_checked(), "over-aligned slot + invoke LIR");
+        let em = must_ok_msg(
+            emit_opt_x64(func.view(), &OneCName("cleanup_callee"), CallMode::GotSlot, 0, alloc),
+            "x86-64 must emit over-aligned slot with cleanup landing pad",
+        );
+        // `and rsp, -64` is `[0x48, 0x83, 0xe4, 0xc0]`.
+        assert!(
+            em.code.windows(4).any(|w| w == [0x48, 0x83, 0xe4, 0xc0]),
+            "prologue must emit `and rsp, -64` for 64-byte slot alignment",
+        );
+        assert!(em.unwind_frame.is_some(), "over-aligned function with landing pad must emit unwind frame");
+        assert_eq!(em.unwind.len(), 2, "invoke and resume must emit unwind rows");
+        assert_eq!(em.unwind[0].action, blaze_code::unwind::Action::Cleanup);
+        assert_eq!(em.unwind[1].action, blaze_code::unwind::Action::Continue);
         assert!(blaze_tier::record::seal(em).is_ok());
     }
 }

@@ -260,6 +260,20 @@ using alloc: Alloc<'a> {
         self.project(address, Proj::Deref, raw)
     }
 
+    /// Returns true when `adjusted`'s leading borrow is lowered as a promoted static constant
+    /// rather than a runtime stack borrow (e.g. `[].iter_mut()`).
+    fn is_promoted_borrow(
+        &self,
+        expr: ExprId,
+        place_kind: Option<PlaceKind>,
+        adjusted: Adjustments<'_>,
+    ) -> Result<bool, BuildError> {
+        let promoted = place_kind != Some(PlaceKind::Static)
+            && self.checked.promoted.binary_search(&expr).is_ok()
+            && !matches!(self.expr(expr)?, Expr::Ref { .. } | Expr::Index { .. });
+        Ok(promoted && matches!(adjusted.first(), Some((AdjustKind::Borrow { raw: false, .. }, _))))
+    }
+
     fn adjusted_operand(
         &mut self,
         expr: ExprId,
@@ -280,9 +294,10 @@ using alloc: Alloc<'a> {
         let promoted = place_kind != Some(PlaceKind::Static)
             && self.checked.promoted.binary_search(&expr).is_ok()
             && !matches!(self.expr(expr)?, Expr::Ref { .. } | Expr::Index { .. });
-        let (current, adjusted) = if let (true, Some((AdjustKind::Borrow { raw: false, .. }, ty))) =
-            (promoted, adjusted.first())
-        {
+        let (current, adjusted) = if self.is_promoted_borrow(expr, place_kind, adjusted)? {
+            let Some((_, ty)) = adjusted.first() else {
+                return Err(malformed("a promoted borrow without its first adjustment"));
+            };
             let ty = self.check_type(ty)?;
             (self.constant(ty, ConstKind::Promoted(self.body.source_expr(expr).0))?, adjusted.suffix(1))
         } else if promoted
@@ -1871,12 +1886,21 @@ using alloc: Alloc<'a> {
 using alloc: Alloc<'a> {
         let first = self.air.0.loans.len();
         let value = self.operand(expr)?;
-        let adjusted = self.adjustments(expr);
+        let inner = self.unadjusted_parens(expr)?;
+        let adjusted = self.adjustments(inner);
+        let place_kind = self.classify_place_expr(inner)?;
+        // A promoted leading borrow (such as `[].iter_mut()`) produces a promoted static constant
+        // with no runtime two-phase loan. Skip that consumed first step when checking reservations.
+        let effective = if self.is_promoted_borrow(inner, place_kind, adjusted)? {
+            adjusted.suffix(1)
+        } else {
+            adjusted
+        };
         // The call owns only the operand's final reservation. A nested call owns
         // any loans it activated while producing that operand.
-        if adjusted
+        if effective
             .iter()
-            .any(|(kind, _)| matches!(kind, AdjustKind::Borrow { two_phase: true, .. }))
+            .any(|(kind, _)| matches!(kind, AdjustKind::Borrow { two_phase: true, raw: false, .. }))
         {
             if let Some((i, _)) = self.air.0.loans.iter().enumerate().skip(first).rev()
                 .find(|(_, loan)| loan.kind == BorrowKind::TwoPhase)
@@ -3219,25 +3243,7 @@ using alloc: Alloc<'a> {
             Operand::Move(place) | Operand::Copy(place) => Some(place),
             Operand::Const(_) => None,
         };
-        for idx in (op_mark..self.work.0.live.len()).rev() {
-            let live = *self.work.0.live.get(idx).ok_or(malformed("an AIR live entry"))?;
-            if !live.storage {
-                continue;
-            }
-            let row = self.place_row(live.place)?;
-            if row.parent.is_some() {
-                continue;
-            }
-            let kind = self.air.0.locals.get(row.local.index())
-                .ok_or(malformed("a missing await operand local"))?.kind;
-            if matches!(kind, LocalKind::Temp(_)) {
-                let direct_consumed = op_direct == Some(live.place);
-                if direct_consumed || self.is_dead_await_temp(stmt_mark, live.place, row.local, live.drop == DropAction::None)? {
-                    self.remove_live_range(idx, idx + 1)?;
-                    self.emit(StmtKind::StorageDead(row.local), span)?;
-                }
-            }
-        }
+        self.end_dead_temps(op_mark, stmt_mark, None, op_direct, span)?;
 
         let fut_mark = self.work.0.live.len();
         let defer_mark = self.work.0.defers.len();
@@ -3452,8 +3458,40 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
-    /// Returns `true` when `place` (owned by `local`) never had its address taken since
-    /// `stmt_mark` and either needs no drop or moved whole before the await suspended.
+    /// End storage for fresh temporaries in `live_mark..` that have no live borrow and no
+    /// drop left. Keep `keep_local` live when specified (e.g. a `match` scrutinee).
+    pub(super) fn end_dead_temps(
+        &mut self,
+        live_mark: usize,
+        stmt_mark: usize,
+        keep_local: Option<blaze_typeck::typed_body::Local>,
+        direct_consumed: Option<PlaceId>,
+        span: Span,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        for idx in (live_mark..self.work.0.live.len()).rev() {
+            let live = *self.work.0.live.get(idx).ok_or(malformed("an AIR live entry"))?;
+            if !live.storage {
+                continue;
+            }
+            let row = self.place_row(live.place)?;
+            if row.parent.is_some() || keep_local == Some(row.local) {
+                continue;
+            }
+            let kind = self.air.0.locals.get(row.local.index())
+                .ok_or(malformed("a temporary local"))?.kind;
+            if matches!(kind, LocalKind::Temp(_)) {
+                let consumed = direct_consumed == Some(live.place);
+                if consumed || self.is_dead_await_temp(stmt_mark, live.place, row.local, live.drop == DropAction::None)? {
+                    self.remove_live_range(idx, idx + 1)?;
+                    self.emit(StmtKind::StorageDead(row.local), span)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Return `true` when `place` (owned by `local`) never had its address taken since
+    /// `stmt_mark` and either needs no drop or moved whole before this point.
     fn is_dead_await_temp(
         &self,
         stmt_mark: usize,
@@ -3682,8 +3720,19 @@ using alloc: Alloc<'a> {
 
     pub(super) fn freeze(&mut self, operand: Operand, expr: ExprId) -> Result<Operand, BuildError>
 using alloc: Alloc<'a> {
-        if matches!(operand, Operand::Const(_)) {
-            return Ok(operand);
+        match operand {
+            Operand::Const(_) => return Ok(operand),
+            Operand::Move(place) | Operand::Copy(place) => {
+                let row = self.place_row(place)?;
+                if row.parent.is_none()
+                    && matches!(
+                        self.air.0.locals.get(row.local.index()).map(|local| local.kind),
+                        Some(LocalKind::Temp(_))
+                    )
+                {
+                    return Ok(operand);
+                }
+            }
         }
         let tmp = self.materialize(operand, expr)?;
         self.consume(tmp)

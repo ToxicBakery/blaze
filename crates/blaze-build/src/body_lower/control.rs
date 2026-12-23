@@ -804,7 +804,12 @@ using alloc: Alloc<'a> {
         let span = self.span(expr);
         let outer = self.work.0.live.len();
         let outer_defers = self.work.0.defers.len();
+        let stmt_mark = self.air.0.statements.len();
         let scrutinee = self.place_base(scrutinee)?;
+        if self.current.is_some() {
+            let scrutinee_local = self.place_row(scrutinee)?.local;
+            self.end_dead_temps(outer, stmt_mark, Some(scrutinee_local), None, span)?;
+        }
         let arms = self
             .body
             .arms
