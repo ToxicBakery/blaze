@@ -812,7 +812,11 @@ pub fn identity(id: &CrateId<'_>) -> String {
     features.dedup();
     let source = match id.source {
         Source::Registry { checksum } => format!("checksum {checksum}"),
-        Source::Git { commit, path } => format!("git {commit} {path}"),
+        Source::Git { commit, path } => {
+            // Write `.` at the repository root so the identity line stays space-delimited.
+            let folder = if path.is_empty() { "." } else { path };
+            format!("git {commit} {folder}")
+        }
         Source::Path { files_sha256 } => format!("files {files_sha256}"),
     };
     format!(

@@ -157,14 +157,24 @@ pub fn git_folders(modules: &Path) -> Result<BTreeMap<String, String>, ProcsErro
         let (Some(name), Some(version), Some((commit, folder))) = (field("name "), field("version "), git.split_once(' ')) else {
             return Err(invalid("incomplete git module identity"));
         };
-        if [name, version, commit].iter().any(|s| s.is_empty() || s.contains(char::is_whitespace))
-            || blaze_scope::crate_env::SeenRoot::git(folder).is_err()
-        {
+        let Some(folder) = parse_git_identity_folder(folder) else {
+            return Err(invalid("invalid git module commit or package folder"));
+        };
+        if [name, version, commit].iter().any(|s| s.is_empty() || s.contains(char::is_whitespace)) {
             return Err(invalid("invalid git module commit or package folder"));
         }
         record_git_folder(&mut git_folders, name, version, commit, folder).map_err(invalid)?;
     }
     Ok(git_folders)
+}
+
+/// Validate a git module identity folder and return its canonical identity form.
+/// Repository root is `.` in identity records and `""` in `SeenRoot::git`.
+fn parse_git_identity_folder(folder: &str) -> Option<&str> {
+    if folder == "." || folder.is_empty() {
+        return Some(".");
+    }
+    blaze_scope::crate_env::SeenRoot::git(folder).ok().map(|_| folder)
 }
 
 fn record_git_folder(
@@ -713,5 +723,58 @@ source = "git+https://example.invalid/repo?rev=0123456789abcdef0123456789abcdef0
         identity.with_id(|id| {
             assert!(matches!(id.source, blaze_proc_macro::module::Source::Git { commit: "0123456789abcdef0123456789abcdef01234567", path: "." }));
         });
+    }
+
+    #[test]
+    fn git_folders_round_trips_repo_root_dot_identity_and_rejects_escape() {
+        let base = std::env::temp_dir().join(std::format!("blaze_procs_git_dot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mod_dir = base.join("proc-macro/modules/0123456789abcdef");
+        if let Err(err) = std::fs::create_dir_all(&mod_dir) {
+            panic!("create test store: {err}");
+        }
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let id_text = blaze_proc_macro::module::identity(&blaze_proc_macro::module::CrateId {
+            name: "root-git-pm",
+            version: "0.2.0",
+            source: blaze_proc_macro::module::Source::Git { commit, path: "." },
+            deps: "deps-hex",
+            features: &[],
+            compiler: "test-compiler",
+        });
+        assert!(id_text.lines().any(|line| line == std::format!("git {commit} .")), "identity text: {id_text}");
+        if let Err(err) = std::fs::write(mod_dir.join("identity"), &id_text) {
+            panic!("write identity: {err}");
+        }
+        let folders = match super::git_folders(&base) {
+            Ok(folders) => folders,
+            Err(err) => panic!("git_folders failed on repo-root dot identity: {err}"),
+        };
+        assert_eq!(git_folder(&folders, "root-git-pm", "0.2.0", commit).map(String::as_str), Some("."));
+
+        // Empty root path normalizes to `.` when written and read.
+        let empty_text = blaze_proc_macro::module::identity(&blaze_proc_macro::module::CrateId {
+            name: "root-git-pm",
+            version: "0.2.0",
+            source: blaze_proc_macro::module::Source::Git { commit, path: "" },
+            deps: "deps-hex",
+            features: &[],
+            compiler: "test-compiler",
+        });
+        assert_eq!(empty_text, id_text);
+        assert_eq!(super::parse_git_identity_folder(""), Some("."));
+        assert_eq!(super::parse_git_identity_folder("."), Some("."));
+        assert_eq!(super::parse_git_identity_folder("crates/pm"), Some("crates/pm"));
+        assert_eq!(super::parse_git_identity_folder("../escape"), None);
+        assert_eq!(super::parse_git_identity_folder("/abs"), None);
+        assert_eq!(super::parse_git_identity_folder("a//b"), None);
+
+        // Negative control: an identity file with a parent-directory escape fails closed.
+        let bad_text = id_text.replace(&std::format!("git {commit} ."), &std::format!("git {commit} ../escape"));
+        if let Err(err) = std::fs::write(mod_dir.join("identity"), &bad_text) {
+            panic!("write bad identity: {err}");
+        }
+        assert!(super::git_folders(&base).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
