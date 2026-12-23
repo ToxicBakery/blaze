@@ -203,7 +203,7 @@ fn linux_power_source() -> PowerSource {
     }
     for path in [const { crate::cstr_from_nul(b"/sys/class/power_supply/BAT0/status\0") }, const { crate::cstr_from_nul(b"/sys/class/power_supply/BAT1/status\0") }] {
         match probe(path, &mut buffer) {
-            Ok(status) if status.starts_with(b"Discharging") => return PowerSource::Battery,
+            Ok(&[b'D', b'i', b's', b'c', b'h', b'a', b'r', b'g', b'i', b'n', b'g', ..]) => return PowerSource::Battery,
             Ok(b"Charging" | b"Full") => return PowerSource::Ac,
             // An unavailable battery provides no evidence about the other battery.
             Ok(_) | Err(_) => {}

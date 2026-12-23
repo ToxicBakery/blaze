@@ -801,7 +801,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
     #[inline(never)]
     fn exec_listen(
         &mut self,
-        req: Listen<'io>,
+        #[blaze::consumes] req: Listen<'io>,
     ) -> Result<Result<Listener<'io>, NetError>, DirectNetHandlerError> {
         let Listen { addr, _brand: _ } = req;
         self.listeners.check_capacity().map_err(DirectNetHandlerError::TableFull)?;
@@ -848,7 +848,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
     #[inline(never)]
     fn exec_connect(
         &mut self,
-        req: Connect<'io>,
+        #[blaze::consumes] req: Connect<'io>,
     ) -> Result<Result<ConnHandle<'io>, NetError>, DirectNetHandlerError> {
         let Connect { addr, _brand: _ } = req;
         self.conns.check_capacity().map_err(DirectNetHandlerError::TableFull)?;

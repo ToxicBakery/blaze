@@ -133,10 +133,13 @@ pub use wait::{futex_wait_bitset_shared, futex_wait_shared, futex_wake_shared};
 #[blaze::nopanic]
 fn take<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
     let field = bytes.get(at..at.checked_add(N)?)?;
-    match field.try_into() {
-        Ok(array) => Some(array),
-        Err(_) => None,
+    let mut array = [0u8; N];
+    let mut i = 0usize;
+    while let (Some(dst), Some(&src)) = (array.get_mut(i), field.get(i)) {
+        *dst = src;
+        i = i.wrapping_add(1);
     }
+    Some(array)
 }
 
 pub(crate) use crate::posix::retry_intr;

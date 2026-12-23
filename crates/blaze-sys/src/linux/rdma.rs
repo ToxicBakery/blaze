@@ -49,7 +49,7 @@ enum UverbsBatch {
 fn scan_uverbs(entries: Entries<'_>) -> UverbsBatch {
     let mut batch = UverbsBatch::End;
     for entry in entries {
-        if entry.name.starts_with(b"uverbs") {
+        if matches!(entry.name, [b'u', b'v', b'e', b'r', b'b', b's', ..]) {
             return UverbsBatch::Found;
         }
         batch = UverbsBatch::More;
@@ -62,11 +62,14 @@ fn scan_uverbs(entries: Entries<'_>) -> UverbsBatch {
 fn walk_uverbs<#[blaze::noalloc] #[blaze::nopanic] F: FnMut() -> Result<UverbsBatch, Errno>>(
     mut next: F,
 ) -> bool {
+    let mut retries = 15u8;
     loop {
-        match super::retry_intr(&mut next) {
+        match next() {
             Ok(UverbsBatch::Found) => return true,
-            Ok(UverbsBatch::More) => {}
-            Ok(UverbsBatch::End) | Err(_) => return false,
+            Ok(UverbsBatch::More) => retries = 15,
+            Ok(UverbsBatch::End) => return false,
+            Err(Errno::Intr) if retries != 0 => retries = retries.wrapping_sub(1),
+            Err(_error) => return false,
         }
     }
 }

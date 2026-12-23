@@ -271,7 +271,7 @@ fn layout(head: &[u8]) -> Result<Load, VdsoError> {
     const HEADER: &str = "the ELF header";
     let ident = bytes_at::<16>(head, 0, 0, HEADER)?;
     // `\x7fELF`, `ELFCLASS64`, this machine's byte order.
-    if !ident.starts_with(b"\x7fELF") || ident.get(4) != Some(&2) || ident.get(5) != Some(&DATA) {
+    if !matches!(ident, [0x7f, b'E', b'L', b'F', 2, data, ..] if data == DATA) {
         return Err(VdsoError::Malformed { what: HEADER });
     }
     // `e_machine` at 18, `e_phentsize` at 54.

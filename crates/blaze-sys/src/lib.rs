@@ -87,6 +87,7 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("errno.rs"),
     include_bytes!("flags.rs"),
     include_bytes!("types.rs"),
+    include_bytes!("iovec.rs"),
     include_bytes!("posix.rs"),
     include_bytes!("linux/mod.rs"),
     include_bytes!("linux/nr.rs"),
@@ -178,6 +179,9 @@ pub mod macos_facts;
 /// `KERN_PROCARGS2` sysctl, and `kill(2)`.
 #[cfg(target_os = "macos")]
 pub mod macos_proc;
+
+#[cfg(unix)]
+pub(crate) mod iovec;
 
 #[cfg(unix)]
 pub mod posix;

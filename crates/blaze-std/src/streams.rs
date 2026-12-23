@@ -66,10 +66,23 @@ impl fmt::Display for StreamsError {
 
 impl core::error::Error for StreamsError {}
 
+trait HandleStream: Send + Sync {
+    fn handle(&self, cx: &Cx, origin: &Origin, bytes: &[u8], reply: &mut Bytes<'_>) -> Result<(), Stopped>;
+}
+
+impl<F> HandleStream for F
+where
+    F: Fn(&Cx, &Origin, &[u8], &mut Bytes<'_>) -> Result<(), Stopped> + Send + Sync,
+{
+    fn handle(&self, cx: &Cx, origin: &Origin, bytes: &[u8], reply: &mut Bytes<'_>) -> Result<(), Stopped> {
+        self(cx, origin, bytes, reply)
+    }
+}
+
 /// Who is at the other end.
 enum Provider {
     Host(Io),
-    Handler(Arc<StreamHandler>),
+    Handler(Arc<dyn HandleStream + 'static>),
 }
 
 impl Clone for Provider {
@@ -189,7 +202,7 @@ impl Stream {
             }),
             Provider::Handler(handler) => {
                 let mut reply = cx.bytes();
-                match handler(cx, &self.origin, bytes, &mut reply) {
+                match handler.handle(cx, &self.origin, bytes, &mut reply) {
                     Ok(()) => {
                         let held = self.inbox.len();
                         match held.saturating_add(reply.as_slice().len()) > self.inbox_most {

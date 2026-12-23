@@ -197,7 +197,11 @@ impl<T, Y: Yield> SpinMutex<T, Y> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn try_lock(&self) -> Option<SpinGuard<'_, T, Y>> {
-        self.try_take(NoPlant).then(|| SpinGuard { lock: self, _value: PhantomData })
+        if self.try_take(NoPlant) {
+            Some(SpinGuard { lock: self, _value: PhantomData })
+        } else {
+            None
+        }
     }
 
     /// The lock, waited for by spinning and then yielding, at most the `rounds` yields it was

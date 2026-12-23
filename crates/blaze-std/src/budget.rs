@@ -50,12 +50,18 @@ impl Budget {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     fn take_here(&self, bytes: u64) -> Result<(), Over> {
-        let took = self.used.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-            used.checked_add(bytes).filter(|after| *after <= self.limit)
-        });
-        match took {
-            Ok(_) => Ok(()),
-            Err(used) => Err(Over { limit: self.limit, used, asked: bytes }),
+        let mut used = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(after) = used.checked_add(bytes) else {
+                return Err(Over { limit: self.limit, used, asked: bytes });
+            };
+            if after > self.limit {
+                return Err(Over { limit: self.limit, used, asked: bytes });
+            }
+            match self.used.compare_exchange_weak(used, after, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(()),
+                Err(current) => used = current,
+            }
         }
     }
 
