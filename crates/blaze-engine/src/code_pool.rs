@@ -37,7 +37,7 @@
 use blaze_drive::table::{Hashed, Table, TableError};
 pub use blaze_drive::Key as CodeKey;
 use blaze_id::ContentId;
-use blaze_own::{Alloc, AllocFailure, DropWith, SharedAlloc, VecDeque, cap::Vec as CapVec};
+use blaze_own::{Alloc, AllocFailure, SharedAlloc, Vec as OwnVec, VecDeque, cap::Vec as CapVec};
 
 use crate::{SMap, SSet};
 
@@ -245,7 +245,7 @@ struct Row<'a> {
     callers: SSet<'a, Child>,
     /// Live children sponsoring preparation of this key.
     sponsors: SSet<'a, Child>,
-    direct: CapVec<CodeKey>,
+    direct: OwnVec<CodeKey, SharedAlloc<'a>>,
 }
 
 struct ChildState<'a> {
@@ -343,10 +343,6 @@ pub struct CodePool<'a> {
 impl Drop for CodePool<'_> {
     fn drop(&mut self) {
         with alloc = self.opts.alloc.local() {
-            // Direct-call storage belongs to the pool, like the row array itself.
-            for row in self.rows.iter_mut() {
-                row.direct.clear_and_free();
-            }
             self.rows.clear_and_free();
             self.children.clear_and_free();
             self.workers.clear_and_free();
@@ -453,7 +449,7 @@ impl<'a> CodePool<'a> {
                 affinity_skips: 0,
                 callers: SSet::new_in(a),
                 sponsors: SSet::new_in(a),
-                direct: CapVec::new(),
+                direct: OwnVec::new_in(a),
             });
         };
         Self::emit(out, Action::Lookup(key))?;
@@ -467,11 +463,9 @@ impl<'a> CodePool<'a> {
         {
             return Err(Error::InvalidRow(id));
         }
-        let Some(row) = self.rows.pop() else {
+        let Some(_row) = self.rows.pop() else {
             return Err(Error::InvalidRow(id));
         };
-        let Row { direct, .. } = row;
-        direct.drop_with(self.opts.alloc.local());
         Ok(())
     }
 
@@ -694,9 +688,7 @@ impl<'a> CodePool<'a> {
                     break;
                 }
                 if callee != row.key && row.direct.last() != Some(&callee) {
-                    with alloc = self.opts.alloc.local() {
-                        row.direct.try_push(callee).map_err(|err| Error::Allocation { column: "direct calls", cause: err.why })?;
-                    };
+                    row.direct.try_push(callee).map_err(|err| Error::Allocation { column: "direct calls", cause: err.why })?;
                 }
             }
         }

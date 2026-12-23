@@ -1477,6 +1477,23 @@ enum Item {
     Exited(ZygoteExit),
 }
 
+/// Polls one child test future and hides the associated error projection from the trait object.
+trait ChildFuture {
+    fn poll_child(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<(RunOutcome, Output<'static>), OneError>>;
+}
+
+impl<F: Future<Output = Result<(RunOutcome, Output<'static>), OneError>>> ChildFuture for F {
+    fn poll_child(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<(RunOutcome, Output<'static>), OneError>> {
+        self.poll(context)
+    }
+}
+
 struct Running<'a> {
     row: u32,
     test: TestId,
@@ -1495,7 +1512,7 @@ struct Running<'a> {
     /// Command-thread host stall time accumulated after the child started: its own
     /// `Doing::Serving` turns plus siblings' host turns while not parked on a code worker.
     stalled: Nanos,
-    child: Pin<std::boxed::Box<dyn Future<Output = Result<(RunOutcome, Output<'static>), OneError>> + 'a>>,
+    child: Pin<std::boxed::Box<dyn ChildFuture + 'a>>,
 }
 
 /// One pinned parent per sandbox process. The command thread owns the front end, the lazy
@@ -1610,7 +1627,7 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
             self.signals.started.set(current.started);
             self.signals.stalled.set(current.stalled.0);
             let turn = (self.now)();
-            let polled = current.child.as_mut().poll(context);
+            let polled = current.child.as_mut().poll_child(context);
             let after = (self.now)();
             let nanos = after.0.saturating_sub(turn.0);
             let doing = self.signals.doing.get();

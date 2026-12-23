@@ -926,43 +926,43 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
 ///
 /// Its working lists (the order and entries) are in `out`'s allocator.
 pub fn seal_segment<A: core::alloc::Allocator + Clone>(namespace: Namespace, records: &[(RecordRef, &[u8])], out: &mut Vec<u8, A>) -> Result<Described, StoreError> {
+    let mut order: Vec<&(RecordRef, &[u8]), A> = Vec::with_capacity_in(records.len(), out.allocator().clone());
+    order.extend(records.iter());
+    // Stable: of two records of one key the first given stays first, and is the one kept.
+    order.sort_by_key(|row| (*row).0.key);
+    let mut previous = None;
+    order.retain_mut(|row| previous.replace((*row).0.key) != Some((*row).0.key));
+    // The payloads lie in key order, as a commit lays them: the bytes are the records', not
+    // the order they came in (rule 25).
+    let laid = order;
+    // Include every index entry before sizing the payloads. Refuse an impossible
+    // layout before hashing any payload, reserving the segment or clearing out.
+    let too_large = |len| StoreError::Shape { namespace, why: RowRefused::TooLong { len, most: SEGMENT_MOST } };
+    let Ok(count) = u32::try_from(laid.len()) else {
+        return Err(too_large(laid.len().widen_to::<u64>().saturating_mul(ENTRY.widen_to::<u64>())));
+    };
+    let tail = u64::from(count) * ENTRY.widen_to::<u64>() + FOOTER.widen_to::<u64>();
+    let mut at = HEADER.widen_to::<u64>();
+    for &&(record, payload) in laid.iter() {
+        let Ok(len) = payload.len().narrow::<u32>() else {
+            return Err(StoreError::TooLong { tag: record.tag, key: record.key, len: payload.len().widen_to::<u64>() });
+        };
+        let end = at.checked_add(u64::from(len)).ok_or_else(|| too_large(u64::MAX))?;
+        at = crate::ceil_ratio_u64(end, ALIGN).checked_mul(ALIGN).ok_or_else(|| too_large(u64::MAX))?;
+        let total = at.checked_add(tail).ok_or_else(|| too_large(u64::MAX))?;
+        if total > SEGMENT_MOST {
+            return Err(too_large(total));
+        }
+    }
+    let index_at = at;
+    let total_len = index_at.checked_add(tail).ok_or_else(|| too_large(u64::MAX))?;
+    shape(total_len, index_at, count, SEGMENT_MOST).map_err(|why| StoreError::Shape { namespace, why })?;
+    if isize::try_from(total_len).is_err() {
+        return Err(too_large(total_len));
+    }
     let owner = Erased::new(out.allocator().clone());
     let alloc = owner.handle();
     with (alloc = alloc) {
-        let mut order = CapVec::with_capacity(records.len());
-        order.extend_from_iter(records.iter());
-        // Stable: of two records of one key the first given stays first, and is the one kept.
-        order.sort_by_key(|row| row.0.key);
-        let mut previous = None;
-        order.retain_mut(|row| previous.replace(row.0.key) != Some(row.0.key));
-        // The payloads lie in key order, as a commit lays them: the bytes are the records', not
-        // the order they came in (rule 25).
-        let laid = order;
-        // Include every index entry before sizing the payloads. Refuse an impossible
-        // layout before hashing any payload, reserving the segment or clearing out.
-        let too_large = |len| StoreError::Shape { namespace, why: RowRefused::TooLong { len, most: SEGMENT_MOST } };
-        let Ok(count) = u32::try_from(laid.len()) else {
-            return Err(too_large(laid.len().widen_to::<u64>().saturating_mul(ENTRY.widen_to::<u64>())));
-        };
-        let tail = u64::from(count) * ENTRY.widen_to::<u64>() + FOOTER.widen_to::<u64>();
-        let mut at = HEADER.widen_to::<u64>();
-        for &&(record, payload) in laid.iter() {
-            let Ok(len) = payload.len().narrow::<u32>() else {
-                return Err(StoreError::TooLong { tag: record.tag, key: record.key, len: payload.len().widen_to::<u64>() });
-            };
-            let end = at.checked_add(u64::from(len)).ok_or_else(|| too_large(u64::MAX))?;
-            at = crate::ceil_ratio_u64(end, ALIGN).checked_mul(ALIGN).ok_or_else(|| too_large(u64::MAX))?;
-            let total = at.checked_add(tail).ok_or_else(|| too_large(u64::MAX))?;
-            if total > SEGMENT_MOST {
-                return Err(too_large(total));
-            }
-        }
-        let index_at = at;
-        let total_len = index_at.checked_add(tail).ok_or_else(|| too_large(u64::MAX))?;
-        shape(total_len, index_at, count, SEGMENT_MOST).map_err(|why| StoreError::Shape { namespace, why })?;
-        if isize::try_from(total_len).is_err() {
-            return Err(too_large(total_len));
-        }
         let mut entries = CapVec::with_capacity(laid.len());
         let sealed = seal_into(
             namespace,
@@ -2535,10 +2535,9 @@ pub(crate) fn find_by<'a>(n: usize, key: &ContentId, key_of: impl FnMut(usize) -
 pub fn find_many<'a, A: core::alloc::Allocator + Clone>(n: usize, keys: &[ContentId], mut key_of: impl FnMut(usize) -> &'a [u8], alloc: A) -> Vec<Option<usize>, A> {
     let mut found: Vec<Option<usize>, A> = Vec::with_capacity_in(keys.len(), alloc.clone());
     found.resize(keys.len(), None);
-    let owner = Erased::new(alloc);
-    with (alloc = owner.handle()) {
-        let mut order = CapVec::with_capacity(keys.len());
-        order.extend_from_iter(keys.iter().zip(found.iter_mut()));
+    {
+        let mut order = Vec::with_capacity_in(keys.len(), alloc);
+        order.extend(keys.iter().zip(found.iter_mut()));
         order.sort_unstable_by(|a, b| a.0.cmp(b.0));
         // Each key sought from where the one before it ended: every entry before has a key below.
         let mut seeker = rows::Seeker::new();

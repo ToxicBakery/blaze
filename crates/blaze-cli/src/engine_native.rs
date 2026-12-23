@@ -922,10 +922,13 @@ fn prepare_crates<'task, 'r: 'task, 'm: 's, 's>(
         })?),
         Platform::LinuxArm64 | Platform::LinuxX86_64 => None,
     };
-    let target_sdk: crate::native_runner_c::TargetSdk<'task> = match sdk {
+    let linux_resolver_ref = standing.linux_sysroot_resolver();
+    // Adapt invariant `LinuxSysrootResolver<'r>` down to the local `'task` lifetime.
+    let linux_resolver = || linux_resolver_ref();
+    let target_sdk: crate::native_runner_c::TargetSdk<'_> = match sdk {
         Some(sdk) if use_pinned_darwin => crate::native_runner_c::TargetSdk::PinnedDarwin(sdk, &standing.native.sdk_tree),
         Some(sdk) => crate::native_runner_c::TargetSdk::Macos(sdk, &standing.native.sdk_tree),
-        None if target.is_host() => crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver()),
+        None if target.is_host() => crate::native_runner_c::TargetSdk::LinuxHost(&linux_resolver),
         None => crate::native_runner_c::TargetSdk::PinnedCross { env_override: standing.place.target_sysroot_env },
     };
     // Disjoint fields: the ask and the readers are shared, the store is the one mutable borrow.

@@ -2228,8 +2228,10 @@ using alloc: Alloc<'a> {
         let row = self.place_row(place)?;
         if row.parent.is_none() {
             // Stage B reads one binding per root local, across all its drop sites.
-            let decl = self.air.0.locals.get_mut(row.local.index()).ok_or(malformed("an AIR drop local"))?;
-            if self.strict_alloc_regions() && decl.drop_context.is_some_and(|old| old.binding != binding) {
+            let strict = self.strict_alloc_regions();
+            let existing = self.air.0.locals.get(row.local.index())
+                .ok_or(malformed("an AIR drop local"))?.drop_context;
+            if strict && existing.is_some_and(|old| old.binding != binding) {
                 let Some(origin_region) = region else {
                     return Err(BuildError::UnsupportedSig { what: WRONG_ALLOC_DROP });
                 };
@@ -2238,7 +2240,8 @@ using alloc: Alloc<'a> {
                 };
                 return Ok(self.unresolved_drop(place, DropRefusal::WrongAllocator(wrong)));
             }
-            if decl.drop_context.is_none() || self.strict_alloc_regions() {
+            if existing.is_none() || strict {
+                let decl = self.air.0.locals.get_mut(row.local.index()).ok_or(malformed("an AIR drop local"))?;
                 decl.drop_context = Some(DropContext { binding, slot: binding.0 });
             }
         }

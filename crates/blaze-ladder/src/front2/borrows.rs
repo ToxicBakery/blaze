@@ -20,7 +20,7 @@ use blaze_flow::loans::{Access, conflicts, for_each_access};
 use blaze_flow::{BorrowFinding, BorrowKind, Flow, Loan, MoveFindingKind, MoveOut, Point, StmtKind, Value};
 use blaze_hash::cap::{Map, Set};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Arc};
+use blaze_own::{Alloc, Arc, DropWith as _, take_option};
 use crate::guarded::SharedVec;
 use blaze_typeck as tc;
 use blaze_typeck::borrow_air::{
@@ -4835,7 +4835,47 @@ impl CallArguments<'_> {
                 slot.expr = view.source_expr(slot.expr);
             }
         }
-        self.report.bindings.sort_unstable_by_key(|binding| binding.call);
+        if self.report.bindings.len() > 1 {
+            let mut sorted = true;
+            for idx in 1..self.report.bindings.len() {
+                let Some(prev_idx) = idx.checked_sub(1) else { continue };
+                let Some(prev) = self.report.bindings.get(prev_idx) else { break };
+                let Some(curr) = self.report.bindings.get(idx) else { break };
+                if prev.call > curr.call {
+                    sorted = false;
+                    break;
+                }
+            }
+            if !sorted {
+                let alloc = self.report.get().1;
+                let len = self.report.bindings.len();
+                let mut order = blaze_own::Vec::with_capacity_in(len, alloc);
+                for (idx, binding) in self.report.bindings.as_slice().iter().enumerate() {
+                    order.push((binding.call, idx));
+                }
+                order.sort_unstable_by_key(|&(call, _)| call);
+                with alloc = alloc {
+                    let mut slots = Vec::<Option<tc::CallArgBinding>>::with_capacity(len);
+                    while let Some(binding) = self.report.bindings.pop() {
+                        slots.push(Some(binding));
+                    }
+                    for &(_, idx) in order.iter() {
+                        if let Some(rev) = len.checked_sub(1).and_then(|last| last.checked_sub(idx)) {
+                            if let Some(slot) = slots.get_mut_at(rev) {
+                                if let Some(binding) = take_option(slot) {
+                                    self.report.bindings.push(binding);
+                                }
+                            }
+                        }
+                    }
+                    slots.drop_with_fn(alloc, |slot| {
+                        if let Some(binding) = slot {
+                            binding.drop_with(alloc);
+                        }
+                    });
+                }
+            }
+        }
         for spec in self.specs.as_mut_slice() {
             spec.expr = view.source_expr(spec.expr);
         }

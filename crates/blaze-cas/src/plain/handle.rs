@@ -358,7 +358,10 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
             return answer;
         }
         let lanes = self.lanes.pin();
-        let mut state = lanes.get(&lane.0).ok_or(PutError::NotWritable { namespace })?.lock();
+        let Some(lane_lock) = lanes.get(&lane.0) else {
+            return Err(PutError::NotWritable { namespace });
+        };
+        let mut state = lane_lock.lock();
         if let Some((kept_tag, kept)) = state.flushing.iter().flat_map(|it| it.iter()).filter(|it| it.batch().namespace() == namespace).find_map(|it| it.get(&key)) {
             if kept_tag == tag && kept == value {
                 return Ok(Put::Same);
@@ -373,8 +376,9 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         // A failed commit must be able to restore both batches in one offset space.
         let flushing = state.flushing.iter().flat_map(|it| it.iter())
             .find(|it| it.batch().namespace() == namespace).map_or(0, |it| it.batch().bytes());
-        let held = state.open.iter_mut().find(|it| it.batch().namespace() == namespace)
-            .ok_or(PutError::NotWritable { namespace })?;
+        let Some(held) = state.open.iter_mut().find(|it| it.batch().namespace() == namespace) else {
+            return Err(PutError::NotWritable { namespace });
+        };
         let end = flushing.saturating_add(held.batch().bytes()).saturating_add(value.len().widen_to::<u64>());
         if (end > format::OFFSET_MOST || format::aligned(end) > (usize::MAX >> 1).widen_to::<u64>())
             && held.get(&key).is_none()

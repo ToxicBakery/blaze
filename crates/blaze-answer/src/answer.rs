@@ -735,7 +735,7 @@ fn summed(kind: SegmentKind, runs: &[(u32, RunView<'_>)], key: u32, mut emit: im
     if runs.len() > MAX_RUNS {
         return Err(cap);
     }
-    let mut cursors = CapVec::with_capacity(runs.len());
+    let mut cursors = Vec::with_capacity_in(runs.len(), alloc);
     let mut tree = [END; 2 * MAX_RUNS];
     // AnswerView::open and Commit::finish cap the total number of runs at MAX_RUNS.
     let leaves = runs.len().next_power_of_two();

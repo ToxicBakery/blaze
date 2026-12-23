@@ -2142,6 +2142,14 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     tmp_dir.0.push_str(BLAZE_TMP_DIR);
     let mut zsh_tmp_prefix = guard(CapString::from_str(tmp_dir.0.as_str()), alloc);
     zsh_tmp_prefix.0.push_str("/zsh");
+    // Declare `shelf_lib` before `vars` so `vars` drops before the borrowed path buffer.
+    let shelf_lib = if matches!(c.sysroot_kind, Sysroot::LinuxHost | Sysroot::Pinned { .. }) && !c.shelf.dir.is_empty() {
+        let mut dir = guard(CapString::from_str(c.shelf.dir), alloc);
+        dir.0.push_str("/lib");
+        Some(dir)
+    } else {
+        None
+    };
 
     let mut vars = Scratch::new();
     let mut saw_rustc = false;
@@ -2190,13 +2198,6 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     vars.push(("PATH", path.0.as_str()));
     vars.push(("TMPDIR", tmp_dir.0.as_str()));
     vars.push(("TMPPREFIX", zsh_tmp_prefix.0.as_str()));
-    let shelf_lib = if matches!(c.sysroot_kind, Sysroot::LinuxHost | Sysroot::Pinned { .. }) && !c.shelf.dir.is_empty() {
-        let mut dir = guard(CapString::from_str(c.shelf.dir), alloc);
-        dir.0.push_str("/lib");
-        Some(dir)
-    } else {
-        None
-    };
     if let Some(lib_dir) = shelf_lib.as_ref() {
         vars.push(("LD_LIBRARY_PATH", lib_dir.0.as_str()));
     }

@@ -276,7 +276,8 @@ fn joins_planned(name: &str, planned: impl Fn(&str) -> bool, planned_family: imp
 /// within [`TOUCH_NS`]), up to a day before the head's. Monotone: only lengthens.
 fn share_fate_expiry<A: Allocator>(roots: &mut [Root], alloc: &A) {
     let storage = Erased::new(alloc);
-    with (alloc = storage.handle()) {
+    let handle = storage.handle();
+    with (alloc = handle) {
         let mut updates = CapVec::with_capacity(roots.len());
         {
             let mut names = CapVec::with_capacity(roots.len());
@@ -301,6 +302,8 @@ fn share_fate_expiry<A: Allocator>(roots: &mut [Root], alloc: &A) {
                 }
                 from = to.max(from + 1);
             }
+            grouped.drop_with(handle);
+            names.drop_with(handle);
         }
         for &(at, latest) in updates.iter() {
             if let Some(root) = roots.get_mut(at) {
@@ -10794,6 +10797,8 @@ impl<A: Allocator + Clone> Plain<A> {
                 out.push(root.name.clone());
             }
         }
+        bad_heads.drop_with(alloc);
+        names.drop_with(alloc);
         out
     }
 
@@ -12602,7 +12607,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         cur_roots_by_name.get(lo..hi).unwrap_or(&[])
                     };
 
-                    plan.iter().any(|(name, expected)| {
+                    let conflict = plan.iter().any(|(name, expected)| {
                         if min_lease.is_some_and(|since| expected.generation >= since) {
                             return true;
                         }
@@ -12625,7 +12630,10 @@ impl<A: Allocator + Clone> Plain<A> {
                                     |prefix| planned_names.binary_search(&prefix).is_ok(),
                                     |family| planned_families.binary_search(&family).is_ok(),
                                 )
-                        }))
+                        }));
+                    planned_families.drop_with(scratch);
+                    cur_roots_by_name.drop_with(scratch);
+                    conflict
                 } else {
                     false
                 };
@@ -12674,6 +12682,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     }) {
                         *seg = None;
                     }
+                    planned_names.drop_with(scratch);
                     return true;
                 }
                 if let Some(plan) = evict {
@@ -12705,6 +12714,7 @@ impl<A: Allocator + Clone> Plain<A> {
                             kept.push(root);
                         }
                         m.roots = kept;
+                        fifo_order.drop_with(scratch);
                     }
                     stats.evicted_roots = before.saturating_sub(m.roots.len()).saturate::<u32>();
                 }
@@ -12782,6 +12792,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     m.retired.push(Retired { id, log: false, since_ns: now_ns, lost: None });
                 }
                 adopt_orphans(m, orphans);
+                planned_names.drop_with(scratch);
                 false
             }
         };
@@ -17130,7 +17141,8 @@ fn roots_may_have_gained_reach<A: Allocator>(
     alloc: &A,
 ) -> bool {
     let storage = Erased::new(alloc);
-    with (alloc = storage.handle()) {
+    let handle = storage.handle();
+    with (alloc = handle) {
         let mut own_live = CapVec::with_capacity(own_roots.len());
         for old in own_roots {
             if old.live_at(plan_now_ns) {
@@ -17138,10 +17150,12 @@ fn roots_may_have_gained_reach<A: Allocator>(
             }
         }
         own_live.sort_unstable();
-        cur_roots.iter().any(|cur| {
+        let gained = cur_roots.iter().any(|cur| {
             cur.live_at(flip_now_ns)
                 && own_live.binary_search(&(cur.name.as_str(), cur.key)).is_err()
-        })
+        });
+        own_live.drop_with(handle);
+        gained
     }
 }
 

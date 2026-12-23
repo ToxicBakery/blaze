@@ -23,7 +23,7 @@ use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId, prepare_built_lir_in_place};
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED, Maker, RecordsProgram, Typing};
 use blaze_ladder::run::special::{EntryForm, Roots};
-use blaze_own::{Alloc, Erased, LinearGuard, SharedAlloc, String, Vec};
+use blaze_own::{Alloc, Erased, SharedAlloc, String, Vec};
 use blaze_run::guarded::GuardedVec;
 use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, seal};
 use blaze_typeck::ItemKey;
@@ -395,9 +395,10 @@ mod window_tests {
     #[test]
     fn dense_walk_barrier_drains_tail_and_remounts_committed_shards() {
         use super::{
-            AsyncShardFlusher, CrateIdx, DenseShardId, InRamShardWorld, LinearGuard,
+            AsyncShardFlusher, CrateIdx, DenseShardId, InRamShardWorld,
             LocalItemIdx, ShardPhase, WalkShardSink, drain_shards,
         };
+        use blaze_own::LinearGuard;
         use blaze_build::compiled_world::ShardId;
         use blaze_cas::plain::{CommittedLend, Settings};
         use blaze_core::FileName;
@@ -737,7 +738,37 @@ fn index_instances(
 
 type WalkFlusher<'a, D> = AsyncShardFlusher<'a, SharedAlloc<'static>, WalkShardSink<'a, D>>;
 type PendingShards<'a, D> = (WalkFlusher<'a, D>, &'a Cx);
-type GuardedShards<'a, D> = LinearGuard<PendingShards<'a, D>, fn(PendingShards<'a, D>)>;
+
+struct GuardedShards<'a, D: blaze_core::Driver> {
+    flusher: Option<WalkFlusher<'a, D>>,
+    cx: &'a Cx,
+}
+
+impl<'a, D: blaze_core::Driver> GuardedShards<'a, D> {
+    fn new(flusher: WalkFlusher<'a, D>, cx: &'a Cx) -> Self {
+        Self { flusher: Some(flusher), cx }
+    }
+
+    fn flusher(&self) -> Option<&WalkFlusher<'a, D>> {
+        self.flusher.as_ref()
+    }
+
+    fn flusher_mut(&mut self) -> Option<&mut WalkFlusher<'a, D>> {
+        self.flusher.as_mut()
+    }
+
+    fn into_flusher(mut self) -> Option<WalkFlusher<'a, D>> {
+        self.flusher.take()
+    }
+}
+
+impl<D: blaze_core::Driver> Drop for GuardedShards<'_, D> {
+    fn drop(&mut self) {
+        if let Some(flusher) = self.flusher.take() {
+            drain_shards((flusher, self.cx));
+        }
+    }
+}
 
 // The normal exit returns the barrier result. On unwind we still have to
 // drain every accepted write, without panicking if stderr has closed.
@@ -761,8 +792,7 @@ fn instance_flusher<'r, D: blaze_core::Driver>(
         .map_err(|why| box_err(ExportCliError::Walk {
             symbol: [0; 32], shown: owned_fmt(format_args!("cold instance world: {why:?}"), frame, heap.alloc()),
         }, heap))?;
-    let mut guarded: GuardedShards<'r, D> =
-        LinearGuard::new((AsyncShardFlusher::new(world, sink), cx), drain_shards::<D>);
+    let mut guarded = GuardedShards::new(AsyncShardFlusher::new(world, sink), cx);
     for row in ready {
         let product = &row.product;
         // A make without portable LIR has an explicitly empty Lower slot.
@@ -776,8 +806,12 @@ fn instance_flusher<'r, D: blaze_core::Driver>(
             (ShardPhase::Lower, lower),
             (ShardPhase::Code, product.code.as_slice()),
         ] {
-            if let Err(why) = guarded.0.insert(row.krate, row.item, phase, bytes) {
-                let barrier = LinearGuard::dismiss(guarded).0.finish_and_sync();
+            let inserted = match guarded.flusher_mut() {
+                Some(flusher) => flusher.insert(row.krate, row.item, phase, bytes),
+                None => continue,
+            };
+            if let Err(why) = inserted {
+                let barrier = guarded.into_flusher().map(AsyncShardFlusher::finish_and_sync);
                 return Err(box_err(ExportCliError::Walk {
                     symbol: [0; 32],
                     shown: owned_fmt(
@@ -974,7 +1008,7 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
         let counts = index_instances(&mut self.made, self.heap)?;
         let sink = WalkShardSink { lent: self.lent, keys: &mut self.made_keys };
         let synced = instance_flusher(&self.made, &counts, sink, self.cx, self.frame, self.heap)
-            .map(|guard| LinearGuard::dismiss(guard).0.finish_and_sync());
+            .map(|guard| guard.into_flusher().map(AsyncShardFlusher::finish_and_sync).transpose());
         // A failed write may have partially committed. Never replay this batch
         // when the pool returns its error to the outer barrier.
         self.made.clear();
@@ -1320,8 +1354,9 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         check_walk_live(self.cx, self.heap)?;
         // The coordinator drives one submission between worker dispatches.
         // A failed step is retained and reported by the consuming barrier.
-        if let Some(guard) = &mut self.flushing {
-            let flusher = &mut guard.0;
+        if let Some(guard) = &mut self.flushing
+            && let Some(flusher) = guard.flusher_mut()
+        {
             if !flusher.world().queue().is_empty() {
                 flusher.step().map_err(|why| box_err(ExportCliError::Walk {
                     symbol: [0; 32],
@@ -1424,7 +1459,7 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
         let row = &self.ready[i];
         let expected = if key == early.item { early.symbol } else { Some(blaze_ladder::symbols::fn_symbol_of_name(name).0) };
         let missing = |part: &str| self.infra_error(format_args!("missing {part} for early order {key:?}"));
-        let world = self.flushing.as_ref().ok_or_else(|| missing("shard flusher"))?.0.world();
+        let world = self.flushing.as_ref().and_then(GuardedShards::flusher).ok_or_else(|| missing("shard flusher"))?.world();
         let head = world.heads_by_idx(row.krate, row.item).ok_or_else(|| missing("head"))?;
         if head != name || row.taken.get() {
             return Ok(None);
@@ -2302,7 +2337,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         heap,
     );
     let worker_sync = host.flush_instances();
-    let synced = host.flushing.take().map(|guard| LinearGuard::dismiss(guard).0.finish_and_sync()).transpose();
+    let synced = host.flushing.take().and_then(GuardedShards::into_flusher).map(AsyncShardFlusher::finish_and_sync).transpose();
     let walk_par_wall_ns = clock
         .now()
         .since(walk_par_started)
